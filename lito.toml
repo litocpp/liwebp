@@ -15,6 +15,7 @@ name = "liwebp-tests"
 sources = ["tests/main.cpp", "tests/webp.cpp"]
 
 [profile.base]
+safety = true
 exceptions = false
 rtti = false
 

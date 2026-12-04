@@ -273,15 +273,6 @@ struct StreamDecoderState {
 
 namespace
 {
-void destroy(StreamDecoderState* state) noexcept {
-    if (state) {
-        [[unsafe]] {
-            Box<StreamDecoderState>::from_raw(
-                rstd::mut_ptr<StreamDecoderState>::from_raw_parts(state));
-        }
-    }
-}
-
 auto locate_image(StreamDecoderState&   state,
                   licolor::PixelViewMut output,
                   WorkingBudget&        budget,
@@ -340,21 +331,19 @@ auto matches_signature(slice<u8> bytes) noexcept -> bool {
            le32(bytes, usize(8)) == fourcc('W', 'E', 'B', 'P');
 }
 
-StreamDecoder::StreamDecoder(StreamDecoder&& other) noexcept
-    : state_(rstd::exchange(other.state_, nullptr)) {
+StreamDecoder::StreamDecoder(Box<StreamDecoderState> state) noexcept
+    : state_(Some(rstd::move(state))) {
+}
+
+StreamDecoder::StreamDecoder(StreamDecoder&& other) noexcept: state_(other.state_.take()) {
 }
 
 auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& {
-    if (this != &other) {
-        destroy(state_);
-        state_ = rstd::exchange(other.state_, nullptr);
-    }
+    if (this != &other) state_ = other.state_.take();
     return *this;
 }
 
-StreamDecoder::~StreamDecoder() {
-    destroy(state_);
-}
+StreamDecoder::~StreamDecoder() = default;
 
 auto StreamDecoder::open(Box<dyn<io::Read>> input, DecodeLimits limits, usize max_working_bytes)
     -> WebpResult<StreamDecoder> {
@@ -368,8 +357,7 @@ auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>> input,
     if (prefix.len() > riff_header_size) return Err(Error::InvalidData());
     if (limits.max_input_bytes < riff_header_size) return Err(Error::LimitExceeded());
     array<u8, 12> riff {};
-    if (! prefix.is_empty())
-        rstd::mem::memcpy(riff.as_mut_slice().as_raw_ptr(), prefix.as_raw_ptr(), prefix.len());
+    rstd::slice_::copy_from_slice(riff.as_mut_slice().subslice(usize(), prefix.len()), prefix);
     auto read = read_input(
         input, riff.as_mut_slice().subslice(prefix.len(), riff_header_size - prefix.len()));
     if (read.is_err()) return Err(read.unwrap_err());
@@ -406,18 +394,17 @@ auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>> input,
                                                                         limits.max_output_bytes,
                                                                         max_working_bytes });
     if (state.is_err()) return Err(Error::Allocation());
-    return Ok(StreamDecoder(state.unwrap().into_raw().as_raw_ptr()));
+    return Ok(StreamDecoder(state.unwrap()));
 }
 
 auto StreamDecoder::info() const& noexcept -> const Header& {
     static constexpr Header empty_header {};
-    return state_ ? state_->header : empty_header;
+    return state_.is_some() ? (*state_)->header : empty_header;
 }
 
 auto StreamDecoder::decode() && -> WebpResult<Image> {
-    if (! state_) return Err(Error::InvalidState());
-    auto state = Box<StreamDecoderState>::from_raw(
-        rstd::mut_ptr<StreamDecoderState>::from_raw_parts(rstd::exchange(state_, nullptr)));
+    if (state_.is_none()) return Err(Error::InvalidState());
+    auto       state     = state_.take().unwrap();
     const auto header    = state->header;
     auto       allocated = licolor::PixelBuffer::make(
         header.width, header.height, header.pixel_format(), state->max_output_bytes);

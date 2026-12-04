@@ -8,22 +8,22 @@ namespace liwebp
 class WorkingBudget;
 
 class WorkingReservation {
-    WorkingBudget* budget_ {};
-    usize          bytes_ {};
+    Option<mut_ref<WorkingBudget>> budget_;
+    usize                          bytes_ {};
 
     WorkingReservation(WorkingBudget& budget, usize bytes) noexcept
-        : budget_(&budget), bytes_(bytes) {}
+        : budget_(Some(mut_ref<WorkingBudget>::from_ref(budget))), bytes_(bytes) {}
     void release() noexcept;
     friend class WorkingBudget;
 
 public:
     WorkingReservation() = default;
     WorkingReservation(WorkingReservation&& other) noexcept
-        : budget_(rstd::exchange(other.budget_, nullptr)), bytes_(other.bytes_) {}
+        : budget_(other.budget_.take()), bytes_(other.bytes_) {}
     auto operator=(WorkingReservation&& other) noexcept -> WorkingReservation& {
         if (this != &other) {
             release();
-            budget_ = rstd::exchange(other.budget_, nullptr);
+            budget_ = other.budget_.take();
             bytes_  = other.bytes_;
         }
         return *this;
@@ -48,7 +48,7 @@ public:
 };
 
 inline void WorkingReservation::release() noexcept {
-    if (budget_) budget_->remaining_ += bytes_;
+    if (budget_.is_some()) (*budget_)->remaining_ += bytes_;
 }
 
 template<typename T>

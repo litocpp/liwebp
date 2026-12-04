@@ -8,11 +8,11 @@ namespace io = rstd::io;
 namespace
 {
 struct FragmentedInput {
-    slice<u8> bytes;
-    usize*    position;
-    usize     fragment;
-    usize     fail_at        = usize::MAX;
-    bool      interrupt_once = false;
+    slice<u8>      bytes;
+    mut_ref<usize> position;
+    usize          fragment;
+    usize          fail_at        = usize::MAX;
+    bool           interrupt_once = false;
 };
 } // namespace
 
@@ -22,7 +22,7 @@ template<>
 struct Impl<io::Read, FragmentedInput> : DefaultInImpl<io::Read, FragmentedInput> {
     auto read(mut_ref<u8[]> output) -> io::Result<usize> {
         auto& input    = this->self();
-        auto& position = *input.position;
+        auto& position = input.position.get_mut();
         if (input.interrupt_once && position >= usize(3)) {
             input.interrupt_once = false;
             return Err(io::Error::from_kind({ io::ErrorKind::Interrupted }));
@@ -140,7 +140,8 @@ TEST(Webp, ResumesAfterShortAndInterruptedProbeAndStopsAtRiffEnd) {
     source.extend_from_slice(alpha);
     source.extend_from_slice("next image"_bytes);
     usize position {};
-    auto  opened = stream({ source.as_slice(), &position, usize(1), usize::MAX, true });
+    auto  opened = stream(
+        { source.as_slice(), mut_ref<usize>::from_ref(position), usize(1), usize::MAX, true });
     ASSERT_TRUE(opened.is_ok());
     EXPECT_LT(position, alpha.len());
     auto reader = opened.unwrap();
@@ -188,7 +189,7 @@ TEST(Webp, DetectsTruncatedTrailingMetadataAndReaderErrors) {
     EXPECT_TRUE(truncated.unwrap_err().is_UnexpectedEof());
 
     usize position {};
-    auto  opened = stream({ alpha, &position, usize(3), usize(41) });
+    auto  opened = stream({ alpha, mut_ref<usize>::from_ref(position), usize(3), usize(41) });
     ASSERT_TRUE(opened.is_ok());
     auto failure = opened.unwrap().decode();
     ASSERT_TRUE(failure.is_err());
@@ -220,7 +221,7 @@ TEST(Webp, BoundsChunkSizesBeforeReadingPayload) {
     source.extend_from_slice(lossless);
     source[usize(16)] = u8(0x3a);
     usize position {};
-    auto  opened = stream({ source.as_slice(), &position, usize(1) });
+    auto  opened = stream({ source.as_slice(), mut_ref<usize>::from_ref(position), usize(1) });
     ASSERT_TRUE(opened.is_err());
     EXPECT_TRUE(opened.unwrap_err().is_InvalidData());
     EXPECT_EQ(position, usize(20));
@@ -231,7 +232,7 @@ TEST(Webp, CanvasHeaderIsRetainedUntilTheImageIsLocated) {
     source.extend_from_slice(alpha);
     source[usize(24)] = u8(3);
     usize position {};
-    auto  opened = stream({ source.as_slice(), &position, usize(8) });
+    auto  opened = stream({ source.as_slice(), mut_ref<usize>::from_ref(position), usize(8) });
     ASSERT_TRUE(opened.is_ok());
     auto decoder = opened.unwrap();
     EXPECT_EQ(position, usize(30));

@@ -49,8 +49,8 @@ struct DecodeLimits {
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
 
 class StreamDecoder {
-    StreamDecoderState* state_;
-    explicit StreamDecoder(StreamDecoderState* state) noexcept: state_(state) {}
+    Option<Box<StreamDecoderState>> state_;
+    explicit StreamDecoder(Box<StreamDecoderState> state) noexcept;
 
 public:
     StreamDecoder(const StreamDecoder&)                    = delete;
