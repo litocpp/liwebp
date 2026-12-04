@@ -1,0 +1,598 @@
+module liwebp;
+
+import :native;
+import licompto;
+
+using namespace rstd::prelude;
+
+namespace liwebp
+{
+namespace
+{
+using Word        = rstd::uint32_t;
+using ImageStream = WorkingBuffer<u32>;
+using Huffman     = licompto::CanonicalHuffmanView<15>;
+
+constexpr unsigned literals      = 256;
+constexpr unsigned lengths       = 24;
+constexpr unsigned cached_colors = literals + lengths;
+constexpr unsigned unset_symbol  = cached_colors + 2048;
+constexpr Word     opaque_black  = 0xff000000u;
+
+class Bits {
+    slice<u8> bytes_;
+    usize     next_ {};
+    Word      cache_ {};
+    unsigned  buffered_ {};
+    bool      eof_ {};
+
+public:
+    explicit Bits(slice<u8> bytes): bytes_(bytes) {}
+
+    // VP8L numeric fields are least-significant bit first.
+    auto read(unsigned count) noexcept -> unsigned {
+        while (buffered_ < count && next_ < bytes_.len()) {
+            cache_ |= Word(bytes_[next_++].to_primitive()) << buffered_;
+            buffered_ += 8;
+        }
+        if (buffered_ < count) {
+            eof_ = true;
+            return 0;
+        }
+        const auto mask   = (Word(1) << count) - 1;
+        const auto result = cache_ & mask;
+        cache_ >>= count;
+        buffered_ -= count;
+        return result;
+    }
+
+    auto eof() const noexcept -> bool { return eof_; }
+};
+
+auto valid_tree(const Huffman& code) noexcept -> bool {
+    return code.complete() || code.symbol_count() == 1;
+}
+
+auto read_symbol(Bits& bits, const Huffman& code) -> WebpResult<unsigned> {
+    if (code.symbol_count() == 1)
+        return Ok(code.lookup(code.max_length(), 0).unwrap().to_primitive());
+
+    unsigned prefix = 0;
+    for (unsigned length = 1; length <= code.max_length(); ++length) {
+        prefix = (prefix << 1) | bits.read(1);
+        if (bits.eof()) return Err(Error::UnexpectedEof());
+        auto symbol = code.lookup(length, prefix);
+        if (symbol.is_some()) return Ok(symbol.unwrap().to_primitive());
+    }
+    return Err(Error::InvalidData());
+}
+
+auto read_lengths(Bits& bits, mut_ref<unsigned[]> output) -> WebpResult<empty> {
+    for (usize i {}; i < output.len(); ++i) output[i] = 0;
+    if (bits.read(1)) {
+        const auto count       = bits.read(1) + 1;
+        const auto symbol_bits = bits.read(1) ? 8u : 1u;
+        const auto first       = usize(bits.read(symbol_bits));
+        const auto second      = count == 2 ? usize(bits.read(8)) : first;
+        if (bits.eof()) return Err(Error::UnexpectedEof());
+        if (first >= output.len() || second >= output.len()) return Err(Error::InvalidData());
+        output[first]  = 1;
+        output[second] = 1;
+        return Ok(empty {});
+    }
+
+    constexpr unsigned order[] = {
+        17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    };
+    array<unsigned, 19> code_lengths {};
+    array<u16, 19>      symbols {};
+    const auto          count = bits.read(4) + 4;
+    for (unsigned i = 0; i < count; ++i) code_lengths[usize(order[i])] = bits.read(3);
+    if (bits.eof()) return Err(Error::UnexpectedEof());
+    auto made = Huffman::from_lengths(code_lengths.as_slice(), symbols.as_mut_slice(), 7);
+    if (made.is_err() || ! valid_tree(made.as_ref().unwrap())) return Err(Error::InvalidData());
+    const auto code = made.unwrap();
+
+    auto tokens = output.len();
+    if (bits.read(1)) {
+        const auto limit_bits = 2 + 2 * bits.read(3);
+        tokens                = usize(2 + bits.read(limit_bits));
+    }
+    if (bits.eof()) return Err(Error::UnexpectedEof());
+    if (tokens > output.len()) return Err(Error::InvalidData());
+
+    unsigned last_nonzero = 8;
+    usize    index {};
+    while (index < output.len() && tokens != usize()) {
+        --tokens;
+        auto decoded = read_symbol(bits, code);
+        if (decoded.is_err()) return Err(decoded.unwrap_err());
+        const auto symbol = decoded.unwrap();
+        if (symbol < 16) {
+            output[index++] = symbol;
+            if (symbol != 0) last_nonzero = symbol;
+            continue;
+        }
+
+        constexpr unsigned repeat_bits[] = { 2, 3, 7 };
+        constexpr unsigned repeat_base[] = { 3, 3, 11 };
+        const auto repeat = usize(repeat_base[symbol - 16] + bits.read(repeat_bits[symbol - 16]));
+        if (bits.eof()) return Err(Error::UnexpectedEof());
+        if (repeat > output.len() - index) return Err(Error::InvalidData());
+        const auto value = symbol == 16 ? last_nonzero : 0;
+        const auto end   = index + repeat;
+        while (index < end) output[index++] = value;
+    }
+    return Ok(empty {});
+}
+
+struct PrefixCode {
+    WorkingBuffer<u16> symbols;
+    Huffman            code;
+    unsigned           singleton = unset_symbol;
+
+    auto read(Bits& bits) const -> WebpResult<unsigned> {
+        if (singleton != unset_symbol) return Ok(singleton);
+        return read_symbol(bits, code);
+    }
+};
+
+auto read_prefix_code(Bits& bits, mut_ref<unsigned[]> lengths, WorkingBudget& budget)
+    -> WebpResult<PrefixCode> {
+    auto read = read_lengths(bits, lengths);
+    if (read.is_err()) return Err(read.unwrap_err());
+    usize count {}, single {};
+    for (usize i {}; i < lengths.len(); ++i) {
+        if (lengths[i] == 0) continue;
+        ++count;
+        single = i;
+    }
+    if (count == usize()) return Err(Error::InvalidData());
+    if (count == usize(1))
+        return Ok(PrefixCode { .singleton = static_cast<unsigned>(single.to_primitive()) });
+
+    auto storage = make_working_buffer<u16>(budget, count);
+    if (storage.is_err()) return Err(storage.unwrap_err());
+    auto symbols = storage.unwrap();
+    auto made    = Huffman::from_lengths(lengths.as_ref(), symbols.values.deref_mut());
+    if (made.is_err() || ! made.as_ref().unwrap().complete()) return Err(Error::InvalidData());
+    return Ok(PrefixCode { rstd::move(symbols), made.unwrap() });
+}
+
+struct PrefixGroup {
+    PrefixCode codes[5];
+};
+
+struct PrefixGroups {
+    ImageStream                selectors;
+    WorkingBuffer<PrefixGroup> groups;
+    unsigned                   tile_width = 0;
+    unsigned                   tile_bits  = 0;
+
+    auto at(unsigned x, unsigned y) const noexcept -> const PrefixGroup& {
+        if (tile_bits == 0) return groups.values[usize()];
+        const auto index = (y >> tile_bits) * tile_width + (x >> tile_bits);
+        const auto group = selectors.values[usize(index)].to_primitive();
+        return groups.values[usize(group)];
+    }
+};
+
+auto subsample(unsigned size, unsigned bits) noexcept -> unsigned {
+    return (size + (1u << bits) - 1) >> bits;
+}
+
+auto read_entropy_image(Bits&          bits,
+                        unsigned       width,
+                        unsigned       height,
+                        bool           main_image,
+                        WorkingBudget& budget) -> WebpResult<ImageStream>;
+
+auto read_prefix_groups(Bits&          bits,
+                        unsigned       width,
+                        unsigned       height,
+                        bool           main_image,
+                        unsigned       cache_size,
+                        WorkingBudget& budget) -> WebpResult<PrefixGroups> {
+    PrefixGroups       result;
+    WorkingBuffer<u32> remap;
+    unsigned           encoded_groups = 1;
+    unsigned           stored_groups  = 1;
+    if (main_image && bits.read(1)) {
+        result.tile_bits  = 2 + bits.read(3);
+        result.tile_width = subsample(width, result.tile_bits);
+        const auto rows   = subsample(height, result.tile_bits);
+        if (bits.eof()) return Err(Error::UnexpectedEof());
+
+        auto selectors = read_entropy_image(bits, result.tile_width, rows, false, budget);
+        if (selectors.is_err()) return Err(selectors.unwrap_err());
+        result.selectors = selectors.unwrap();
+        for (auto value : result.selectors.values.as_slice()) {
+            const auto group = ((value.to_primitive() >> 8) & 0xffffu) + 1;
+            encoded_groups   = rstd::cmp::max(encoded_groups, group);
+        }
+
+        auto mapping = make_working_buffer<u32>(budget, usize(encoded_groups));
+        if (mapping.is_err()) return Err(mapping.unwrap_err());
+        remap         = mapping.unwrap();
+        stored_groups = 0;
+        for (usize i {}; i < result.selectors.values.len(); ++i) {
+            const auto group = usize((result.selectors.values[i].to_primitive() >> 8) & 0xffffu);
+            if (remap.values[group] == u32()) remap.values[group] = u32(++stored_groups);
+            result.selectors.values[i] = remap.values[group] - u32(1);
+        }
+    }
+    if (bits.eof()) return Err(Error::UnexpectedEof());
+
+    auto groups = make_working_buffer<PrefixGroup>(budget, usize(stored_groups));
+    if (groups.is_err()) return Err(groups.unwrap_err());
+    result.groups = groups.unwrap();
+    auto lengths  = make_working_buffer<unsigned>(budget, usize(cached_colors + cache_size));
+    if (lengths.is_err()) return Err(lengths.unwrap_err());
+    auto scratch = lengths.unwrap();
+
+    const unsigned alphabets[] = { cached_colors + cache_size, literals, literals, literals, 40 };
+    for (unsigned group = 0; group < encoded_groups; ++group) {
+        const auto index = result.tile_bits == 0 ? 1u : remap.values[usize(group)].to_primitive();
+        for (unsigned channel = 0; channel < 5; ++channel) {
+            auto decoded = read_prefix_code(
+                bits,
+                scratch.values.deref_mut().subslice(usize(), usize(alphabets[channel])),
+                budget);
+            if (decoded.is_err()) return Err(decoded.unwrap_err());
+            // Sparse group IDs still carry code descriptions in the bitstream.
+            if (index != 0)
+                result.groups.values[usize(index - 1)].codes[channel] = decoded.unwrap();
+        }
+    }
+    return Ok(rstd::move(result));
+}
+
+auto prefix_value(Bits& bits, unsigned prefix) noexcept -> unsigned {
+    if (prefix < 4) return prefix + 1;
+    const auto extra_bits = (prefix - 2) >> 1;
+    const auto base       = (2 + (prefix & 1)) << extra_bits;
+    return base + bits.read(extra_bits) + 1;
+}
+
+auto pixel_distance(unsigned width, unsigned value) noexcept -> usize {
+    // Packed row and column offsets from libwebp's VP8L distance mapping table.
+    constexpr unsigned offsets[] = {
+        0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1a, 0x26, 0x2a, 0x38, 0x05, 0x37,
+        0x39, 0x15, 0x1b, 0x36, 0x3a, 0x25, 0x2b, 0x48, 0x04, 0x47, 0x49, 0x14, 0x1c, 0x35, 0x3b,
+        0x46, 0x4a, 0x24, 0x2c, 0x58, 0x45, 0x4b, 0x34, 0x3c, 0x03, 0x57, 0x59, 0x13, 0x1d, 0x56,
+        0x5a, 0x23, 0x2d, 0x44, 0x4c, 0x55, 0x5b, 0x33, 0x3d, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1e,
+        0x66, 0x6a, 0x22, 0x2e, 0x54, 0x5c, 0x43, 0x4d, 0x65, 0x6b, 0x32, 0x3e, 0x78, 0x01, 0x77,
+        0x79, 0x53, 0x5d, 0x11, 0x1f, 0x64, 0x6c, 0x42, 0x4e, 0x76, 0x7a, 0x21, 0x2f, 0x75, 0x7b,
+        0x31, 0x3f, 0x63, 0x6d, 0x52, 0x5e, 0x00, 0x74, 0x7c, 0x41, 0x4f, 0x10, 0x20, 0x62, 0x6e,
+        0x30, 0x73, 0x7d, 0x51, 0x5f, 0x40, 0x72, 0x7e, 0x61, 0x6f, 0x50, 0x71, 0x7f, 0x60, 0x70,
+    };
+    constexpr auto near_distances = sizeof(offsets) / sizeof(offsets[0]);
+    if (value > near_distances) return usize(value - near_distances);
+    const auto offset = offsets[value - 1];
+    const auto distance =
+        static_cast<int>((offset >> 4) * width) + 8 - static_cast<int>(offset & 15);
+    return usize(rstd::cmp::max(1, distance));
+}
+
+auto argb(unsigned alpha, unsigned red, unsigned green, unsigned blue) noexcept -> Word {
+    return (Word(alpha) << 24) | (Word(red) << 16) | (Word(green) << 8) | Word(blue);
+}
+
+auto channel(Word pixel, unsigned shift) noexcept -> unsigned {
+    return (pixel >> shift) & 255u;
+}
+
+auto read_literal(Bits& bits, const PrefixGroup& group, unsigned green) -> WebpResult<u32> {
+    auto red = group.codes[1].read(bits);
+    if (red.is_err()) return Err(red.unwrap_err());
+    auto blue = group.codes[2].read(bits);
+    if (blue.is_err()) return Err(blue.unwrap_err());
+    auto alpha = group.codes[3].read(bits);
+    if (alpha.is_err()) return Err(alpha.unwrap_err());
+    return Ok(u32(argb(alpha.unwrap(), red.unwrap(), green, blue.unwrap())));
+}
+
+auto read_entropy_image(Bits&          bits,
+                        unsigned       width,
+                        unsigned       height,
+                        bool           main_image,
+                        WorkingBudget& budget) -> WebpResult<ImageStream> {
+    unsigned cache_bits = 0;
+    if (bits.read(1)) {
+        cache_bits = bits.read(4);
+        if (bits.eof()) return Err(Error::UnexpectedEof());
+        if (cache_bits == 0 || cache_bits > 11) return Err(Error::InvalidData());
+    }
+    if (bits.eof()) return Err(Error::UnexpectedEof());
+    const auto cache_size = cache_bits == 0 ? 0u : 1u << cache_bits;
+    auto       groups     = read_prefix_groups(bits, width, height, main_image, cache_size, budget);
+    if (groups.is_err()) return Err(groups.unwrap_err());
+    const auto model = groups.unwrap();
+
+    const auto size  = usize(width) * usize(height);
+    auto       image = make_working_buffer<u32>(budget, size);
+    if (image.is_err()) return Err(image.unwrap_err());
+    auto output        = image.unwrap();
+    auto cache_storage = make_working_buffer<u32>(budget, usize(cache_size));
+    if (cache_storage.is_err()) return Err(cache_storage.unwrap_err());
+    auto cache    = cache_storage.unwrap();
+    auto position = usize();
+    auto emit     = [&](u32 pixel) {
+        output.values[position++] = pixel;
+        if (cache_bits != 0) {
+            const Word hash = pixel.to_primitive() * Word(0x1e35a7bdu);
+            cache.values[usize(hash >> (32 - cache_bits))] = pixel;
+        }
+    };
+
+    while (position < size) {
+        const auto  index   = static_cast<unsigned>(position.to_primitive());
+        const auto& group   = model.at(index % width, index / width);
+        auto        decoded = group.codes[0].read(bits);
+        if (decoded.is_err()) return Err(decoded.unwrap_err());
+        const auto symbol = decoded.unwrap();
+        if (symbol < literals) {
+            auto pixel = read_literal(bits, group, symbol);
+            if (pixel.is_err()) return Err(pixel.unwrap_err());
+            emit(pixel.unwrap());
+        } else if (symbol < cached_colors) {
+            const auto count = usize(prefix_value(bits, symbol - literals));
+            if (bits.eof()) return Err(Error::UnexpectedEof());
+            auto decoded_distance = group.codes[4].read(bits);
+            if (decoded_distance.is_err()) return Err(decoded_distance.unwrap_err());
+            const auto distance =
+                pixel_distance(width, prefix_value(bits, decoded_distance.unwrap()));
+            if (bits.eof()) return Err(Error::UnexpectedEof());
+            if (distance > position || count > size - position) return Err(Error::InvalidData());
+            const auto end = position + count;
+            while (position < end) emit(output.values[position - distance]);
+        } else {
+            const auto index = symbol - cached_colors;
+            if (index >= cache_size) return Err(Error::InvalidData());
+            emit(cache.values[usize(index)]);
+        }
+    }
+    return Ok(rstd::move(output));
+}
+
+auto add_pixels(Word pixel, Word residual) noexcept -> Word {
+    constexpr Word mask = 0x00ff00ffu;
+    const auto     rb   = ((pixel & mask) + (residual & mask)) & mask;
+    const auto     ag   = (((pixel >> 8) & mask) + ((residual >> 8) & mask)) & mask;
+    return (ag << 8) | rb;
+}
+
+auto average(Word a, Word b) noexcept -> Word {
+    return (a & b) + (((a ^ b) & 0xfefefefeu) >> 1);
+}
+
+auto select_pixel(Word left, Word top, Word diagonal) noexcept -> Word {
+    unsigned left_distance = 0, top_distance = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        const auto l = channel(left, shift);
+        const auto t = channel(top, shift);
+        const auto d = channel(diagonal, shift);
+        left_distance += rstd::cmp::max(t, d) - rstd::min(t, d);
+        top_distance += rstd::cmp::max(l, d) - rstd::min(l, d);
+    }
+    return left_distance < top_distance ? left : top;
+}
+
+template<bool Half>
+auto clamped_predictor(Word left, Word top, Word diagonal) noexcept -> Word {
+    const auto mean   = average(left, top);
+    Word       result = 0;
+    for (unsigned shift = 0; shift < 32; shift += 8) {
+        const auto d = static_cast<int>(channel(diagonal, shift));
+        int        guess;
+        if constexpr (Half) {
+            const auto m = static_cast<int>(channel(mean, shift));
+            guess        = m + (m - d) / 2;
+        } else {
+            guess = static_cast<int>(channel(left, shift) + channel(top, shift)) - d;
+        }
+        result |= Word(rstd::min(255, rstd::cmp::max(0, guess))) << shift;
+    }
+    return result;
+}
+
+auto predictor(unsigned mode, Word left, Word top, Word top_left, Word top_right) noexcept -> Word {
+    switch (mode) {
+    case 1: return left;
+    case 2: return top;
+    case 3: return top_right;
+    case 4: return top_left;
+    case 5: return average(average(left, top_right), top);
+    case 6: return average(left, top_left);
+    case 7: return average(left, top);
+    case 8: return average(top_left, top);
+    case 9: return average(top, top_right);
+    case 10: return average(average(left, top_left), average(top, top_right));
+    case 11: return select_pixel(left, top, top_left);
+    case 12: return clamped_predictor<false>(left, top, top_left);
+    case 13: return clamped_predictor<true>(left, top, top_left);
+    default: return opaque_black;
+    }
+}
+
+enum class TransformKind : unsigned
+{
+    Predictor,
+    Color,
+    SubtractGreen,
+    Index
+};
+
+struct Transform {
+    TransformKind kind  = TransformKind::Predictor;
+    unsigned      width = 0;
+    unsigned      bits  = 0;
+    ImageStream   image;
+};
+
+void inverse_predictor(mut_ref<u32[]> pixels, const Transform& transform, unsigned height) {
+    const auto width = transform.width;
+    const auto tiles = subsample(width, transform.bits);
+    pixels[usize()]  = u32(add_pixels(pixels[usize()].to_primitive(), opaque_black));
+    for (unsigned x = 1; x < width; ++x) {
+        const auto i = usize(x);
+        pixels[i] = u32(add_pixels(pixels[i].to_primitive(), pixels[i - usize(1)].to_primitive()));
+    }
+    for (unsigned y = 1; y < height; ++y) {
+        const auto row   = usize(y * width);
+        const auto upper = row - usize(width);
+        pixels[row] = u32(add_pixels(pixels[row].to_primitive(), pixels[upper].to_primitive()));
+        for (unsigned x = 1; x < width; ++x) {
+            const auto i     = row + usize(x);
+            const auto u     = upper + usize(x);
+            const auto t     = usize((y >> transform.bits) * tiles + (x >> transform.bits));
+            const auto mode  = channel(transform.image.values[t].to_primitive(), 8);
+            const auto guess = predictor(mode,
+                                         pixels[i - usize(1)].to_primitive(),
+                                         pixels[u].to_primitive(),
+                                         pixels[u - usize(1)].to_primitive(),
+                                         pixels[u + usize(1)].to_primitive());
+            pixels[i]        = u32(add_pixels(pixels[i].to_primitive(), guess));
+        }
+    }
+}
+
+auto color_delta(unsigned multiplier, unsigned channel) noexcept -> int {
+    auto signed_byte = [](unsigned value) {
+        return static_cast<int>(value) - (value >= 128 ? 256 : 0);
+    };
+    return (signed_byte(multiplier) * signed_byte(channel)) >> 5;
+}
+
+void inverse_color(mut_ref<u32[]> pixels, const Transform& transform, unsigned height) {
+    const auto width = transform.width;
+    const auto tiles = subsample(width, transform.bits);
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            const auto i           = usize(y * width + x);
+            const auto t           = usize((y >> transform.bits) * tiles + (x >> transform.bits));
+            const auto multipliers = transform.image.values[t].to_primitive();
+            const auto p           = pixels[i].to_primitive();
+            const auto g           = channel(p, 8);
+            const auto r =
+                (static_cast<int>(channel(p, 16)) + color_delta(channel(multipliers, 0), g)) & 255;
+            const auto b =
+                (static_cast<int>(channel(p, 0)) + color_delta(channel(multipliers, 8), g) +
+                 color_delta(channel(multipliers, 16), static_cast<unsigned>(r))) &
+                255;
+            pixels[i] = u32((p & 0xff00ff00u) | (Word(r) << 16) | Word(b));
+        }
+    }
+}
+
+auto inverse_index(ImageStream&     pixels,
+                   const Transform& transform,
+                   unsigned         height,
+                   WorkingBudget&   budget) -> WebpResult<empty> {
+    const auto width        = transform.width;
+    const auto packed_width = subsample(width, transform.bits);
+    const auto index_bits   = 8u >> transform.bits;
+    const auto mask         = (1u << index_bits) - 1;
+    const auto group_mask   = (1u << transform.bits) - 1;
+
+    // Widths can be unchanged for a one-pixel image even when indices are packed.
+    ImageStream expanded;
+    if (packed_width != width) {
+        auto storage = make_working_buffer<u32>(budget, usize(width) * usize(height));
+        if (storage.is_err()) return Err(storage.unwrap_err());
+        expanded = storage.unwrap();
+    }
+    auto output = packed_width == width ? pixels.values.deref_mut() : expanded.values.deref_mut();
+    for (unsigned y = 0; y < height; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            const auto source = usize(y * packed_width + (x >> transform.bits));
+            const auto pack   = channel(pixels.values[source].to_primitive(), 8);
+            const auto index  = usize((pack >> ((x & group_mask) * index_bits)) & mask);
+            output[usize(y * width + x)] =
+                index < transform.image.values.len() ? transform.image.values[index] : u32();
+        }
+    }
+    if (packed_width != width) pixels = rstd::move(expanded);
+    return Ok(empty {});
+}
+} // namespace
+
+auto decode_vp8l(slice<u8> image_stream, Header header, WorkingBudget& budget)
+    -> WebpResult<WorkingBuffer<u32>> {
+    auto       width  = header.width.to_primitive();
+    const auto height = header.height.to_primitive();
+    if (width == 0 || height == 0 || width > 16384 || height > 16384)
+        return Err(Error::InvalidData());
+    Bits      bits(image_stream);
+    Transform transforms[4];
+    unsigned  count = 0, seen = 0;
+    while (bits.read(1)) {
+        const auto kind = bits.read(2);
+        if (bits.eof()) return Err(Error::UnexpectedEof());
+        if ((seen & (1u << kind)) != 0) return Err(Error::InvalidData());
+        seen |= 1u << kind;
+        auto& transform = transforms[count++];
+        transform.kind  = static_cast<TransformKind>(kind);
+        transform.width = width;
+
+        if (transform.kind == TransformKind::Index) {
+            const auto colors = bits.read(8) + 1;
+            if (bits.eof()) return Err(Error::UnexpectedEof());
+            transform.bits = colors <= 2 ? 3 : colors <= 4 ? 2 : colors <= 16 ? 1 : 0;
+            width          = subsample(width, transform.bits);
+            auto palette   = read_entropy_image(bits, colors, 1, false, budget);
+            if (palette.is_err()) return Err(palette.unwrap_err());
+            transform.image = palette.unwrap();
+            Word previous   = 0;
+            for (usize i {}; i < transform.image.values.len(); ++i) {
+                previous = add_pixels(previous, transform.image.values[i].to_primitive());
+                transform.image.values[i] = u32(previous);
+            }
+        } else if (transform.kind != TransformKind::SubtractGreen) {
+            transform.bits = bits.read(3) + 2;
+            if (bits.eof()) return Err(Error::UnexpectedEof());
+            auto data = read_entropy_image(bits,
+                                           subsample(width, transform.bits),
+                                           subsample(height, transform.bits),
+                                           false,
+                                           budget);
+            if (data.is_err()) return Err(data.unwrap_err());
+            transform.image = data.unwrap();
+            if (transform.kind == TransformKind::Predictor) {
+                for (auto pixel : transform.image.values.as_slice())
+                    if (channel(pixel.to_primitive(), 8) > 13) return Err(Error::InvalidData());
+            }
+        }
+    }
+    if (bits.eof()) return Err(Error::UnexpectedEof());
+
+    auto entropy = read_entropy_image(bits, width, height, true, budget);
+    if (entropy.is_err()) return Err(entropy.unwrap_err());
+    auto pixels = entropy.unwrap();
+    while (count != 0) {
+        auto& transform = transforms[--count];
+        switch (transform.kind) {
+        case TransformKind::Predictor:
+            inverse_predictor(pixels.values.deref_mut(), transform, height);
+            break;
+        case TransformKind::Color:
+            inverse_color(pixels.values.deref_mut(), transform, height);
+            break;
+        case TransformKind::SubtractGreen:
+            for (usize i {}; i < pixels.values.len(); ++i) {
+                const auto p     = pixels.values[i].to_primitive();
+                const auto g     = channel(p, 8);
+                pixels.values[i] = u32(add_pixels(p, argb(0, g, 0, g)));
+            }
+            break;
+        case TransformKind::Index: {
+            auto expanded = inverse_index(pixels, transform, height, budget);
+            if (expanded.is_err()) return Err(expanded.unwrap_err());
+            break;
+        }
+        }
+        transform.image = ImageStream {};
+    }
+    return Ok(rstd::move(pixels));
+}
+} // namespace liwebp

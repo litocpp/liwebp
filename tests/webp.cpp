@@ -1,0 +1,248 @@
+#include <rstd/test/gtest.hpp>
+import liwebp;
+
+using namespace rstd::prelude;
+using namespace rstd::literals;
+namespace io = rstd::io;
+
+namespace
+{
+struct FragmentedInput {
+    slice<u8> bytes;
+    usize*    position;
+    usize     fragment;
+    usize     fail_at        = usize::MAX;
+    bool      interrupt_once = false;
+};
+} // namespace
+
+namespace rstd
+{
+template<>
+struct Impl<io::Read, FragmentedInput> : DefaultInImpl<io::Read, FragmentedInput> {
+    auto read(mut_ref<u8[]> output) -> io::Result<usize> {
+        auto& input    = this->self();
+        auto& position = *input.position;
+        if (input.interrupt_once && position >= usize(3)) {
+            input.interrupt_once = false;
+            return Err(io::Error::from_kind({ io::ErrorKind::Interrupted }));
+        }
+        if (position >= input.fail_at)
+            return Err(io::Error::from_kind({ io::ErrorKind::BrokenPipe }));
+        auto count = rstd::min(output.len(), input.bytes.len() - position);
+        count      = rstd::min(count, input.fragment);
+        count      = rstd::min(count, input.fail_at - position);
+        for (usize i {}; i < count; ++i) output[i] = input.bytes[position + i];
+        position += count;
+        return Ok(count);
+    }
+};
+} // namespace rstd
+
+namespace
+{
+// Encoded with Pillow and checked against libwebp 1.6.0 WebPDecodeRGBA.
+constexpr auto lossy            = "\x52\x49\x46\x46\x3c\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x20"
+                                  "\x30\x00\x00\x00\x30\x02\x00\x9d\x01\x2a\x02\x00\x02\x00\x01\x00"
+                                  "\x1c\x25\xa0\x02\x74\xba\x01\xf8\x01\xf8\x00\x04\x68\x00\x00\xfe"
+                                  "\xf0\x53\x1f\xff\x65\x5f\x09\x91\xff\xb5\x5f\xff\x53\x83\x07\x3e"
+                                  "\x7e\x3f\xc0\x00"_bytes;
+constexpr auto lossless         = "\x52\x49\x46\x46\x44\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c"
+                                  "\x38\x00\x00\x00\x2f\x02\x40\x00\x10\x2f\x20\x16\x4c\x43\x04\x5d"
+                                  "\x89\x4c\x20\x9b\x38\x44\x72\x7f\xb8\x26\x16\x4c\x43\x12\x9d\x41"
+                                  "\x8c\x40\xd2\x06\x96\x6c\xd5\x96\xec\xcd\x4e\x5c\xef\x81\x18\x42"
+                                  "\x20\x10\xa0\x8c\x15\x4b\x7c\x12\xd1\xff\x58\x0f"_bytes;
+constexpr auto alpha            = "\x52\x49\x46\x46\x8e\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x58"
+                                  "\x0a\x00\x00\x00\x18\x00\x00\x00\x02\x00\x00\x01\x00\x00\x41\x4c"
+                                  "\x50\x48\x07\x00\x00\x00\x00\x00\x40\xff\x80\x01\xfe\x00\x56\x50"
+                                  "\x38\x20\x3e\x00\x00\x00\xd0\x01\x00\x9d\x01\x2a\x03\x00\x02\x00"
+                                  "\x01\x00\x1c\x25\x94\x02\x74\x01\x0e\xfe\x03\x8e\x00\x00\xfe\xea"
+                                  "\x5f\xff\x06\x66\xff\xca\xbc\xbf\xff\x8f\xf3\xff\xe1\x81\x7e\x0b"
+                                  "\xfd\x8e\xbe\x00\xb1\xbf\xd2\x0b\xad\x99\xae\x04\xc3\x59\x63\x8a"
+                                  "\x1d\x60\x00\x00\x45\x58\x49\x46\x1a\x00\x00\x00\x4d\x4d\x00\x2a"
+                                  "\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06"
+                                  "\x00\x00\x00\x00\x00\x00"_bytes;
+constexpr auto compressed_alpha = "\x52\x49\x46\x46\x76\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x58"
+                                  "\x0a\x00\x00\x00\x10\x00\x00\x00\x07\x00\x00\x07\x00\x00\x41\x4c"
+                                  "\x50\x48\x1f\x00\x00\x00\x01\x3f\x20\x16\x4c\x24\x76\xe7\x0f\x1a"
+                                  "\x44\x44\xa4\x0e\xc2\x6c\x23\x85\xb1\x8c\x65\x2c\xe7\xff\x3d\x83"
+                                  "\x88\xfe\x07\xb6\x0f\x00\x56\x50\x38\x20\x30\x00\x00\x00\x30\x02"
+                                  "\x00\x9d\x01\x2a\x08\x00\x08\x00\x01\x00\x1c\x25\xa0\x02\x74\xba"
+                                  "\x01\xf8\x01\xf8\x00\x04\x68\x00\x00\xfe\xf0\x53\x1f\xff\x65\x5f"
+                                  "\x09\x91\xff\xb5\x5f\xff\x53\x83\x07\x3e\x7e\x3f\xc0\x00"_bytes;
+constexpr auto animated         = "\x52\x49\x46\x46\xb6\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x58"
+                                  "\x0a\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x01\x00\x00\x41\x4e"
+                                  "\x49\x4d\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x41\x4e\x4d\x46"
+                                  "\x48\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x01\x00\x00"
+                                  "\x64\x00\x00\x02\x56\x50\x38\x20\x30\x00\x00\x00\x30\x01\x00\x9d"
+                                  "\x01\x2a\x02\x00\x02\x00\x01\x40\x26\x25\xa0\x00\x03\x70\x00\xfe"
+                                  "\xef\x51\x2f\xff\xfd\x09\x3f\xff\x82\x4f\xff\xe0\x93\xf8\x4c\xff"
+                                  "\xff\xce\xc1\xff\xde\x8f\xfd\x31\xea\x20\x00\x00\x41\x4e\x4d\x46"
+                                  "\x3a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x01\x00\x00"
+                                  "\x64\x00\x00\x00\x56\x50\x38\x20\x22\x00\x00\x00\x34\x01\x00\x9d"
+                                  "\x01\x2a\x02\x00\x02\x00\x00\x00\x26\x25\x94\x00\x03\x70\x00\xfe"
+                                  "\xfc\x98\xc7\xf8\x32\xdb\x62\xa3\xe8\x68\xd3\xcc\x80\x00"_bytes;
+
+constexpr auto lossy_row       = "\x20\x6e\xbc\xff\x20\x6e\xbc\xff"_bytes;
+constexpr auto lossless_pixels = "\x10\x20\x30\x00\x40\x50\x60\x40\x70\x80\x90\xff"
+                                 "\xa0\xb0\xc0\x80\xd0\xe0\xf0\x01\x12\x13\x14\xfe"_bytes;
+constexpr auto alpha_pixels    = "\x12\x24\x37\x00\x45\x54\x66\x40\x6f\x78\x85\xff"
+                                 "\xa5\xb6\xca\x80\xce\xdd\xef\x01\x0d\x16\x23\xfe"_bytes;
+constexpr auto compressed_alpha_row =
+    "\x20\x6e\xbc\x14\x20\x6e\xbc\x32\x20\x6e\xbc\x50\x20\x6e\xbc\x6e"
+    "\x20\x6e\xbc\x8c\x20\x6e\xbc\xaa\x20\x6e\xbc\xc8\x20\x6e\xbc\xe6"_bytes;
+
+auto stream(FragmentedInput input, usize max_working_bytes = usize(256 * 1024 * 1024))
+    -> liwebp::WebpResult<liwebp::StreamDecoder> {
+    auto reader = Box<dyn<io::Read>>::make(input);
+    return liwebp::StreamDecoder::open(rstd::move(reader), {}, max_working_bytes);
+}
+} // namespace
+
+TEST(Webp, DetectsRiffWebpSignature) {
+    EXPECT_TRUE(liwebp::matches_signature(lossy.subslice(usize(), usize(12))));
+    EXPECT_FALSE(liwebp::matches_signature(lossy.subslice(usize(), usize(11))));
+    EXPECT_FALSE(liwebp::matches_signature("RIFF\x3c\0\0\0WAVE"_bytes));
+}
+
+TEST(Webp, StaticVariantsMatchReferenceRgba) {
+    struct Case {
+        slice<u8> encoded, pixels;
+        u32       width, height;
+    };
+    const Case cases[] {
+        { lossy, lossy_row, u32(2), u32(2) },
+        { lossless, lossless_pixels, u32(3), u32(2) },
+        { alpha, alpha_pixels, u32(3), u32(2) },
+        { compressed_alpha, compressed_alpha_row, u32(8), u32(8) },
+    };
+    for (const auto& test : cases) {
+        auto decoded = liwebp::decode(test.encoded);
+        ASSERT_TRUE(decoded.is_ok());
+        auto image = decoded.unwrap();
+        EXPECT_EQ(image.header.width, test.width);
+        EXPECT_EQ(image.header.height, test.height);
+        EXPECT_TRUE(image.header.pixel_format() == licolor::PixelFormat::Rgba8);
+        EXPECT_TRUE(image.pixels.format() == licolor::PixelFormat::Rgba8);
+        const auto row_bytes = usize(test.width.to_primitive()) * usize(4);
+        for (u32 y {}; y < test.height; ++y) {
+            const auto offset   = usize(y.to_primitive()) * row_bytes;
+            const auto expected = test.pixels.len() == row_bytes
+                                      ? test.pixels
+                                      : test.pixels.subslice(offset, row_bytes);
+            EXPECT_EQ(image.pixels.bytes().subslice(offset, row_bytes), expected);
+        }
+    }
+}
+
+TEST(Webp, ResumesAfterShortAndInterruptedProbeAndStopsAtRiffEnd) {
+    Vec<u8> source;
+    source.extend_from_slice(alpha);
+    source.extend_from_slice("next image"_bytes);
+    usize position {};
+    auto  opened = stream({ source.as_slice(), &position, usize(1), usize::MAX, true });
+    ASSERT_TRUE(opened.is_ok());
+    EXPECT_LT(position, alpha.len());
+    auto reader = opened.unwrap();
+    EXPECT_EQ(reader.info().width, u32(3));
+    EXPECT_EQ(reader.info().height, u32(2));
+    auto decoded = rstd::move(reader).decode();
+    ASSERT_TRUE(decoded.is_ok());
+    auto image = decoded.unwrap();
+    EXPECT_EQ(image.pixels.bytes(), alpha_pixels);
+    EXPECT_EQ(position, alpha.len());
+}
+
+TEST(Webp, LosslessSelectsEntropyGroupsByLocation) {
+    constexpr auto encoded = "\x52\x49\x46\x46\x22\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c"
+                             "\x16\x00\x00\x00\x2f\x07\xc0\x00\x10\x84\x09\x88\xe8\x7f\xd8\x8f"
+                             "\x4e\xd7\xa8\xe1\x51\xc0\x7a\xf4\x25\x02"_bytes;
+    constexpr auto row     = "\xd3\x1f\x46\xe1\xd3\x1f\x46\xe1\xd3\x1f\x46\xe1\xd3\x1f\x46\xe1"
+                             "\x1e\x80\x2f\x00\x1e\x80\x2f\x00\x1e\x80\x2f\x00\x1e\x80\x2f\x00"_bytes;
+    auto           decoded = liwebp::decode(encoded);
+    ASSERT_TRUE(decoded.is_ok());
+    auto output = decoded.unwrap();
+    EXPECT_EQ(output.header.height, u32(4));
+    for (usize y {}; y < usize(4); ++y)
+        EXPECT_EQ(output.pixels.bytes().subslice(y * row.len(), row.len()), row);
+}
+
+TEST(Webp, LosslessCombinesOverlapCopyAndColorCache) {
+    constexpr auto encoded  = "\x52\x49\x46\x46\x3e\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c"
+                              "\x32\x00\x00\x00\x2f\x04\x00\x00\x10\x06\x01\x44\x02\x00\x00\x00"
+                              "\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00"
+                              "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\xc0"
+                              "\xca\xd8\x9d\xbe\xa4\x06"_bytes;
+    constexpr auto expected = "\x8c\x5a\x3b\x2f\x8c\x5a\x3b\x2f\x8c\x5a\x3b\x2f"
+                              "\x8c\x5a\x3b\x2f\x8c\x5a\x3b\x2f"_bytes;
+    auto           decoded  = liwebp::decode(encoded);
+    ASSERT_TRUE(decoded.is_ok());
+    auto output = decoded.unwrap();
+    EXPECT_EQ(output.pixels.bytes(), expected);
+}
+
+TEST(Webp, DetectsTruncatedTrailingMetadataAndReaderErrors) {
+    // The last byte is in EXIF, beyond the complete VP8 payload.
+    auto truncated = liwebp::decode(alpha.subslice(usize(), alpha.len() - usize(1)));
+    ASSERT_TRUE(truncated.is_err());
+    EXPECT_TRUE(truncated.unwrap_err().is_UnexpectedEof());
+
+    usize position {};
+    auto  opened = stream({ alpha, &position, usize(3), usize(41) });
+    ASSERT_TRUE(opened.is_ok());
+    auto failure = opened.unwrap().decode();
+    ASSERT_TRUE(failure.is_err());
+    EXPECT_TRUE(failure.unwrap_err().is_Io());
+    EXPECT_EQ(position, usize(41));
+}
+
+TEST(Webp, EnforcesInputOutputAndWorkingBudgets) {
+    auto input = liwebp::decode(lossless, { .max_input_bytes = lossless.len() - usize(1) });
+    ASSERT_TRUE(input.is_err());
+    EXPECT_TRUE(input.unwrap_err().is_LimitExceeded());
+
+    auto output = liwebp::decode(lossless, { .max_output_bytes = usize(23) });
+    ASSERT_TRUE(output.is_err());
+    EXPECT_TRUE(output.unwrap_err().is_LimitExceeded());
+
+    auto scratch = liwebp::decode(lossless, {}, usize(1));
+    ASSERT_TRUE(scratch.is_err());
+    EXPECT_TRUE(scratch.unwrap_err().is_LimitExceeded());
+
+    // The encoded payload fits by itself, but cannot coexist with the decode tables and history.
+    auto concurrent = liwebp::decode(lossless, {}, lossless.len() - usize(25));
+    ASSERT_TRUE(concurrent.is_err());
+    EXPECT_TRUE(concurrent.unwrap_err().is_LimitExceeded());
+}
+
+TEST(Webp, BoundsChunkSizesBeforeReadingPayload) {
+    Vec<u8> source;
+    source.extend_from_slice(lossless);
+    source[usize(16)] = u8(0x3a);
+    usize position {};
+    auto  opened = stream({ source.as_slice(), &position, usize(1) });
+    ASSERT_TRUE(opened.is_err());
+    EXPECT_TRUE(opened.unwrap_err().is_InvalidData());
+    EXPECT_EQ(position, usize(20));
+}
+
+TEST(Webp, CanvasHeaderIsRetainedUntilTheImageIsLocated) {
+    Vec<u8> source;
+    source.extend_from_slice(alpha);
+    source[usize(24)] = u8(3);
+    usize position {};
+    auto  opened = stream({ source.as_slice(), &position, usize(8) });
+    ASSERT_TRUE(opened.is_ok());
+    auto decoder = opened.unwrap();
+    EXPECT_EQ(position, usize(30));
+    EXPECT_EQ(decoder.info().width, u32(4));
+    auto decoded = rstd::move(decoder).decode();
+    ASSERT_TRUE(decoded.is_err());
+    EXPECT_TRUE(decoded.unwrap_err().is_InvalidData());
+}
+
+TEST(Webp, RejectsAnimation) {
+    auto decoded = liwebp::decode(animated);
+    ASSERT_TRUE(decoded.is_err());
+    EXPECT_TRUE(decoded.unwrap_err().is_UnsupportedAnimation());
+}

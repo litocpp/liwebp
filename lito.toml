@@ -1,0 +1,27 @@
+[package]
+name = "liwebp"
+version = "0.1.0"
+license = "(MIT OR Apache-2.0) AND BSD-3-Clause"
+authors = ["hypengw <hypengwip@gmail.com>"]
+
+[lib]
+name = "liwebp"
+module = "liwebp"
+archive = "liwebp"
+sources = ["src/lib.cppm", "src/native.cppm", "src/vp8_pixels.cppm", "src/vp8_tables.cppm", "src/container.cpp", "src/vp8.cpp", "src/vp8l.cpp"]
+
+[[test]]
+name = "liwebp-tests"
+sources = ["tests/main.cpp", "tests/webp.cpp"]
+
+[profile.base]
+exceptions = false
+rtti = false
+
+[dependencies]
+rstd-std = { version = "0.1.17", pub = true }
+licolor = { version = "0.1.0", pub = true }
+licompto = { version = "0.1.0" }
+
+[dev-dependencies]
+rstd-test = { version = "0.1.17" }
