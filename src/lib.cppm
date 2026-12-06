@@ -49,10 +49,22 @@ struct DecodeLimits {
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
 
 class StreamDecoder {
-    Option<Box<StreamDecoderState>> state_;
-    explicit StreamDecoder(Box<StreamDecoderState> state) noexcept;
+    using Storage = Box<StreamDecoderState, rstd::alloc::SharedAllocator>;
+    Option<Storage> state_;
+    explicit StreamDecoder(Storage state) noexcept;
 
 public:
+    template<typename Reader>
+        requires rstd::Impled<Reader, rstd::io::Read>
+    static auto open(Reader input, DecodeLimits limits = {},
+                     usize max_working_bytes = usize(256 * 1024 * 1024),
+                     rstd::alloc::SharedAllocator working = {}) -> WebpResult<StreamDecoder> {
+        using ReadBox = Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>;
+        auto owned = ReadBox::try_make_in(working.clone(), rstd::move(input));
+        if (owned.is_err()) return Err(Error::Allocation());
+        return open(owned.unwrap(), limits, max_working_bytes, rstd::move(working));
+    }
+
     StreamDecoder(const StreamDecoder&)                    = delete;
     auto operator=(const StreamDecoder&) -> StreamDecoder& = delete;
     StreamDecoder(StreamDecoder&& other) noexcept;
@@ -61,21 +73,33 @@ public:
 
     // Opens one RIFF WebP and reads the features needed to describe its output.
     // The working limit covers temporary heap buffers, separately from the output raster.
-    static auto open(Box<dyn<rstd::io::Read>> input,
+    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
                      DecodeLimits             limits            = {},
-                     usize                    max_working_bytes = usize(256 * 1024 * 1024))
+                     usize                    max_working_bytes = usize(256 * 1024 * 1024),
+                     rstd::alloc::SharedAllocator working = {})
         -> WebpResult<StreamDecoder>;
     // Copies up to 12 already-read bytes. The reader starts immediately after the prefix.
-    static auto open_with_prefix(Box<dyn<rstd::io::Read>> input,
+    static auto open_with_prefix(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
                                  slice<u8>                prefix,
                                  DecodeLimits             limits = {},
-                                 usize max_working_bytes         = usize(256 * 1024 * 1024))
+                                 usize max_working_bytes         = usize(256 * 1024 * 1024),
+                                 rstd::alloc::SharedAllocator working = {})
         -> WebpResult<StreamDecoder>;
+    template<typename Reader>
+        requires rstd::Impled<Reader, rstd::io::Read>
+    static auto open_with_prefix(Reader input, slice<u8> prefix, DecodeLimits limits = {},
+                                 usize max_working_bytes = usize(256 * 1024 * 1024),
+                                 rstd::alloc::SharedAllocator working = {}) -> WebpResult<StreamDecoder> {
+        using ReadBox = Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>;
+        auto owned = ReadBox::try_make_in(working.clone(), rstd::move(input));
+        if (owned.is_err()) return Err(Error::Allocation());
+        return open_with_prefix(owned.unwrap(), prefix, limits, max_working_bytes, rstd::move(working));
+    }
     auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
     auto info() const&& -> const Header& = delete;
 
     // On success, consumes the declared RIFF container and returns straight RGBA8.
-    auto decode() && -> WebpResult<Image>;
+    auto decode(rstd::alloc::SharedAllocator output = {}) && -> WebpResult<Image>;
 };
 
 auto decode(slice<u8>    bytes,

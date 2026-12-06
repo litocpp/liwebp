@@ -33,10 +33,13 @@ public:
 
 class WorkingBudget {
     usize remaining_;
+    rstd::alloc::SharedAllocator allocator_;
     friend class WorkingReservation;
 
 public:
-    explicit WorkingBudget(usize limit) noexcept: remaining_(limit) {}
+    explicit WorkingBudget(usize limit, rstd::alloc::SharedAllocator allocator = {}) noexcept
+        : remaining_(limit), allocator_(rstd::move(allocator)) {}
+    auto allocator() const -> rstd::alloc::SharedAllocator { return allocator_.clone(); }
     WorkingBudget(const WorkingBudget&)                    = delete;
     auto operator=(const WorkingBudget&) -> WorkingBudget& = delete;
 
@@ -54,7 +57,7 @@ inline void WorkingReservation::release() noexcept {
 template<typename T>
 struct WorkingBuffer {
     WorkingReservation   reservation;
-    ::alloc::vec::Vec<T> values;
+    ::alloc::vec::Vec<T, rstd::alloc::SharedAllocator> values;
 };
 
 template<typename T>
@@ -63,7 +66,7 @@ auto make_working_buffer(WorkingBudget& budget, usize count) -> WebpResult<Worki
     if (bytes.is_none()) return Err(Error::LimitExceeded());
     auto reserved = budget.reserve(*bytes);
     if (reserved.is_err()) return Err(reserved.unwrap_err());
-    ::alloc::vec::Vec<T> values;
+    ::alloc::vec::Vec<T, rstd::alloc::SharedAllocator> values(budget.allocator());
     if (values.try_reserve_exact(count).is_err()) return Err(Error::Allocation());
     values.resize_with(count, [] {
         return T {};

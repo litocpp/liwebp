@@ -34,7 +34,7 @@ struct EncodedImage {
     Option<Vp8Frame> vp8;
 };
 
-auto read_input(Box<dyn<io::Read>>& input, mut_ref<u8[]> output) -> WebpResult<empty> {
+auto read_input(Box<dyn<io::Read>, rstd::alloc::SharedAllocator>& input, mut_ref<u8[]> output) -> WebpResult<empty> {
     auto result = io::read_exact(input, output);
     if (result.is_ok()) return Ok(empty {});
     auto error = result.unwrap_err();
@@ -75,7 +75,7 @@ auto chunk_kind(unsigned tag) noexcept -> ChunkKind {
 }
 
 struct RiffReader {
-    Box<dyn<io::Read>> input;
+    Box<dyn<io::Read>, rstd::alloc::SharedAllocator> input;
     usize              remaining;
 
     auto read(mut_ref<u8[]> bytes) -> WebpResult<empty> {
@@ -269,6 +269,7 @@ struct StreamDecoderState {
     Option<EncodedImage> image;
     usize                max_output_bytes;
     usize                max_working_bytes;
+    rstd::alloc::SharedAllocator working;
 };
 
 namespace
@@ -331,7 +332,7 @@ auto matches_signature(slice<u8> bytes) noexcept -> bool {
            le32(bytes, usize(8)) == fourcc('W', 'E', 'B', 'P');
 }
 
-StreamDecoder::StreamDecoder(Box<StreamDecoderState> state) noexcept
+StreamDecoder::StreamDecoder(Storage state) noexcept
     : state_(Some(rstd::move(state))) {
 }
 
@@ -345,15 +346,17 @@ auto StreamDecoder::operator=(StreamDecoder&& other) noexcept -> StreamDecoder& 
 
 StreamDecoder::~StreamDecoder() = default;
 
-auto StreamDecoder::open(Box<dyn<io::Read>> input, DecodeLimits limits, usize max_working_bytes)
+auto StreamDecoder::open(Box<dyn<io::Read>, rstd::alloc::SharedAllocator> input, DecodeLimits limits, usize max_working_bytes,
+                         rstd::alloc::SharedAllocator working)
     -> WebpResult<StreamDecoder> {
-    return open_with_prefix(rstd::move(input), {}, limits, max_working_bytes);
+    return open_with_prefix(rstd::move(input), {}, limits, max_working_bytes, rstd::move(working));
 }
 
-auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>> input,
+auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>, rstd::alloc::SharedAllocator> input,
                                      slice<u8>          prefix,
                                      DecodeLimits       limits,
-                                     usize max_working_bytes) -> WebpResult<StreamDecoder> {
+                                     usize max_working_bytes,
+                                     rstd::alloc::SharedAllocator working) -> WebpResult<StreamDecoder> {
     if (prefix.len() > riff_header_size) return Err(Error::InvalidData());
     if (limits.max_input_bytes < riff_header_size) return Err(Error::LimitExceeded());
     array<u8, 12> riff {};
@@ -388,11 +391,12 @@ auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>> input,
                              u64(licolor::pixel_bytes(header.pixel_format()).to_primitive());
     if (raster_size > u64(limits.max_output_bytes.to_primitive()))
         return Err(Error::LimitExceeded());
-    auto state = Box<StreamDecoderState>::try_make(StreamDecoderState { rstd::move(reader),
+    auto control = working.clone();
+    auto state = Storage::try_make_in(rstd::move(control), StreamDecoderState { rstd::move(reader),
                                                                         header,
                                                                         rstd::move(image),
                                                                         limits.max_output_bytes,
-                                                                        max_working_bytes });
+                                                                        max_working_bytes, rstd::move(working) });
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(StreamDecoder(state.unwrap()));
 }
@@ -402,12 +406,12 @@ auto StreamDecoder::info() const& noexcept -> const Header& {
     return state_.is_some() ? (*state_)->header : empty_header;
 }
 
-auto StreamDecoder::decode() && -> WebpResult<Image> {
+auto StreamDecoder::decode(rstd::alloc::SharedAllocator output_memory) && -> WebpResult<Image> {
     if (state_.is_none()) return Err(Error::InvalidState());
     auto       state     = state_.take().unwrap();
     const auto header    = state->header;
     auto       allocated = licolor::PixelBuffer::make(
-        header.width, header.height, header.pixel_format(), state->max_output_bytes);
+        header.width, header.height, header.pixel_format(), state->max_output_bytes, rstd::move(output_memory));
     if (allocated.is_err()) {
         switch (allocated.unwrap_err()) {
         case licolor::PixelError::Allocation: return Err(Error::Allocation());
@@ -417,7 +421,7 @@ auto StreamDecoder::decode() && -> WebpResult<Image> {
     }
     auto          pixels = allocated.unwrap();
     auto          output = pixels.view_mut();
-    WorkingBudget budget(state->max_working_bytes);
+    WorkingBudget budget(state->max_working_bytes, state->working.clone());
     bool          has_alpha = false;
     auto          image     = locate_image(*state, output, budget, has_alpha);
     if (image.is_err()) return Err(image.unwrap_err());
@@ -429,7 +433,7 @@ auto StreamDecoder::decode() && -> WebpResult<Image> {
 }
 
 auto decode(slice<u8> bytes, DecodeLimits limits, usize max_working_bytes) -> WebpResult<Image> {
-    auto input = Box<dyn<io::Read>>::try_make(io::Cursor(bytes));
+    auto input = Box<dyn<io::Read>, rstd::alloc::SharedAllocator>::try_make_in({}, io::Cursor(bytes));
     if (input.is_err()) return Err(Error::Allocation());
     auto opened = StreamDecoder::open(input.unwrap(), limits, max_working_bytes);
     if (opened.is_err()) return Err(opened.unwrap_err());
