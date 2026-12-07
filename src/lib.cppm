@@ -9,7 +9,8 @@ using namespace rstd::prelude;
 namespace liwebp
 {
 struct StreamDecoderState;
-}
+struct AnimationDecoderState;
+} // namespace liwebp
 
 export namespace liwebp
 {
@@ -21,7 +22,8 @@ class Error {
               (LimitExceeded),
               (Allocation),
               (InvalidState),
-              (Io, (rstd::io::Error cause;)))
+              (Io, (rstd::io::Error cause;)),
+              (NotAnimated))
 };
 
 template<typename T>
@@ -44,6 +46,28 @@ struct Image {
 struct DecodeLimits {
     usize max_input_bytes { 256 * 1024 * 1024 };
     usize max_output_bytes { 256 * 1024 * 1024 };
+};
+
+enum class Disposal
+{
+    Keep,
+    Background
+};
+enum class Blend
+{
+    Alpha,
+    Replace
+};
+
+struct FrameInfo {
+    u32      left {}, top {}, width {}, height {}, delay_ms {};
+    Disposal disposal = Disposal::Keep;
+    Blend    blend    = Blend::Alpha;
+};
+
+struct AnimationFrame {
+    FrameInfo            info;
+    licolor::PixelBuffer pixels;
 };
 
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
@@ -102,6 +126,49 @@ public:
     auto decode(rstd::alloc::SharedAllocator output = {}) && -> WebpResult<Image>;
 };
 
+class AnimationDecoder {
+    using Storage = Box<AnimationDecoderState, rstd::alloc::SharedAllocator>;
+    Option<Storage> state_;
+    explicit AnimationDecoder(Storage state) noexcept;
+
+public:
+    AnimationDecoder(AnimationDecoder&& other) noexcept;
+    auto operator=(AnimationDecoder&& other) noexcept -> AnimationDecoder&;
+    ~AnimationDecoder();
+
+    // The working limit includes the compositing canvas. The output limit applies to each frame.
+    static auto open(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
+                     DecodeLimits                                           limits = {},
+                     usize                        max_working_bytes = usize(256 * 1024 * 1024),
+                     rstd::alloc::SharedAllocator working = {}) -> WebpResult<AnimationDecoder>;
+    static auto open_with_prefix(Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator> input,
+                                 slice<u8>                                              prefix,
+                                 DecodeLimits                                           limits = {},
+                                 usize max_working_bytes              = usize(256 * 1024 * 1024),
+                                 rstd::alloc::SharedAllocator working = {})
+        -> WebpResult<AnimationDecoder>;
+
+    template<typename Reader>
+        requires rstd::Impled<Reader, rstd::io::Read>
+    static auto open(Reader                       input,
+                     DecodeLimits                 limits            = {},
+                     usize                        max_working_bytes = usize(256 * 1024 * 1024),
+                     rstd::alloc::SharedAllocator working = {}) -> WebpResult<AnimationDecoder> {
+        using ReadBox = Box<dyn<rstd::io::Read>, rstd::alloc::SharedAllocator>;
+        auto owned    = ReadBox::try_make_in(working.clone(), rstd::move(input));
+        if (owned.is_err()) return Err(Error::Allocation());
+        return open(owned.unwrap(), limits, max_working_bytes, rstd::move(working));
+    }
+
+    auto info() const noexcept -> Header;
+    // Total plays, including the first. Zero means infinite.
+    auto loop_count() const noexcept -> u32;
+    // The ANIM color is metadata. Compositing clears to transparent black as libwebp does.
+    auto background() const noexcept -> licolor::Srgba8;
+    // Returns an owned canvas, or None at the RIFF boundary. An error ends decoding.
+    auto next_frame(rstd::alloc::SharedAllocator output = {}) -> WebpResult<Option<AnimationFrame>>;
+};
+
 auto decode(slice<u8>    bytes,
             DecodeLimits limits            = {},
             usize        max_working_bytes = usize(256 * 1024 * 1024)) -> WebpResult<Image>;
@@ -137,6 +204,9 @@ struct Impl<fmt::Display, liwebp::Error> : ImplBase<liwebp::Error> {
             }
             RSTD_CASE(Io, cause) {
                 return write("I/O failed"_str) && f.write_fmt(fmt::Arguments::make(": {}", cause));
+            }
+            RSTD_CASE(NotAnimated) {
+                return write("image has no animation"_str);
             }
         }
         return false;

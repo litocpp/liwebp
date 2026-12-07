@@ -247,3 +247,117 @@ TEST(Webp, RejectsAnimation) {
     ASSERT_TRUE(decoded.is_err());
     EXPECT_TRUE(decoded.unwrap_err().is_UnsupportedAnimation());
 }
+
+namespace
+{
+// RGBA animation checked against WebPAnimDecoder.
+constexpr auto composited = "\x52\x49\x46\x46\xea\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x58"
+                            "\x0a\x00\x00\x00\x12\x00\x00\x00\x03\x00\x00\x03\x00\x00\x41\x4e"
+                            "\x49\x4d\x06\x00\x00\x00\xf4\x72\x35\x67\x05\x00\x41\x4e\x4d\x46"
+                            "\x2a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x03\x00\x00"
+                            "\x07\x00\x00\x02\x56\x50\x38\x4c\x11\x00\x00\x00\x2f\x03\xc0\x00"
+                            "\x00\x07\x50\x99\x92\x95\xa2\xff\x81\x88\xe8\x7f\x00\x00\x41\x4e"
+                            "\x4d\x46\x2a\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x00\x00\x01"
+                            "\x00\x00\x0b\x00\x00\x01\x56\x50\x38\x4c\x11\x00\x00\x00\x2f\x01"
+                            "\x40\x00\x10\x07\x50\xbc\x72\x17\xa5\x80\x81\x88\xe8\x7f\x00\x00"
+                            "\x41\x4e\x4d\x46\x28\x00\x00\x00\x00\x00\x00\x01\x00\x00\x01\x00"
+                            "\x00\x01\x00\x00\x1d\x00\x00\x02\x56\x50\x38\x4c\x10\x00\x00\x00"
+                            "\x2f\x01\x40\x00\x10\x07\xd0\x96\x3e\x54\x2b\x02\x11\xd1\xff\x00"
+                            "\x41\x4e\x4d\x46\x2a\x00\x00\x00\x01\x00\x00\x00\x00\x00\x01\x00"
+                            "\x00\x01\x00\x00\x00\x00\x00\x00\x56\x50\x38\x4c\x11\x00\x00\x00"
+                            "\x2f\x01\x40\x00\x10\x07\x50\xad\xe2\x15\xbe\x86\x81\x88\xe8\x7f"
+                            "\x00\x00"_bytes;
+} // namespace
+
+TEST(WebpAnimation, CompositesOwnedFramesAndStopsAtRiffBoundary) {
+    Vec<u8> source;
+    source.extend_from_slice(composited);
+    source.extend_from_slice("next image"_bytes);
+    usize position {};
+    auto  opened = liwebp::AnimationDecoder::open(
+        FragmentedInput {
+            source.as_slice(), mut_ref<usize>::from_ref(position), usize(1), usize::MAX, true },
+        { .max_input_bytes = composited.len() });
+    ASSERT_TRUE(opened.is_ok());
+    auto decoder = opened.unwrap();
+    EXPECT_EQ(position, usize(44));
+    EXPECT_EQ(decoder.info().width, u32(4));
+    EXPECT_EQ(decoder.info().height, u32(4));
+    EXPECT_EQ(decoder.loop_count(), u32(5));
+    const auto background = decoder.background();
+    EXPECT_EQ(background.r, u8(0x35));
+    EXPECT_EQ(background.g, u8(0x72));
+    EXPECT_EQ(background.b, u8(0xf4));
+    EXPECT_EQ(background.a, u8(0x67));
+
+    auto first = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(first.info.delay_ms, u32(7));
+    EXPECT_TRUE(first.info.blend == liwebp::Blend::Replace);
+    auto second = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(second.info.left, u32(2));
+    EXPECT_EQ(second.info.width, u32(2));
+    EXPECT_EQ(second.info.delay_ms, u32(11));
+    EXPECT_TRUE(second.info.blend == liwebp::Blend::Alpha);
+    EXPECT_TRUE(second.info.disposal == liwebp::Disposal::Background);
+    EXPECT_EQ(second.pixels.bytes().subslice(usize(), usize(16)),
+              "\x64\x32\x14\xff\x64\x32\x14\xff\xa0\x55\x1e\xff\xa0\x55\x1e\xff"_bytes);
+    auto third = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(third.info.top, u32(2));
+    EXPECT_EQ(third.info.delay_ms, u32(29));
+    EXPECT_EQ(third.pixels.bytes().subslice(usize(), usize(16)),
+              "\x64\x32\x14\xff\x64\x32\x14\xff\0\0\0\0\0\0\0\0"_bytes);
+    EXPECT_EQ(third.pixels.bytes().subslice(usize(32), usize(4)), "\x0f\x2d\x5a\0"_bytes);
+    auto last = decoder.next_frame().unwrap().unwrap();
+    EXPECT_EQ(last.info.delay_ms, u32());
+    EXPECT_EQ(last.pixels.bytes().subslice(usize(8), usize(4)), "\x77\x59\xef\x86"_bytes);
+    EXPECT_EQ(first.pixels.bytes().subslice(usize(8), usize(4)), "\x64\x32\x14\xff"_bytes);
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_none());
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_none());
+    EXPECT_EQ(position, composited.len());
+}
+
+TEST(WebpAnimation, EnforcesFrameChunkAndCanvasBounds) {
+    Vec<u8> source;
+    source.extend_from_slice(composited);
+    source.deref_mut()[usize(48)] = u8(40);
+    auto decoder = liwebp::AnimationDecoder::open(io::Cursor(source.as_slice())).unwrap();
+    auto first   = decoder.next_frame();
+    ASSERT_TRUE(first.is_err());
+    EXPECT_TRUE(first.unwrap_err().is_InvalidData());
+    auto later = decoder.next_frame();
+    ASSERT_TRUE(later.is_err());
+    EXPECT_TRUE(later.unwrap_err().is_InvalidState());
+
+    source.deref_mut()[usize(48)] = u8(42);
+    source.deref_mut()[usize(52)] = u8(1);
+    auto outside = liwebp::AnimationDecoder::open(io::Cursor(source.as_slice())).unwrap();
+    auto invalid = outside.next_frame();
+    ASSERT_TRUE(invalid.is_err());
+    EXPECT_TRUE(invalid.unwrap_err().is_InvalidData());
+}
+
+TEST(WebpAnimation, EnforcesWorkingAndOutputBudgets) {
+    auto too_small =
+        liwebp::AnimationDecoder::open(io::Cursor(composited), { .max_output_bytes = usize(63) });
+    ASSERT_TRUE(too_small.is_err());
+    EXPECT_TRUE(too_small.unwrap_err().is_LimitExceeded());
+    auto no_scratch =
+        liwebp::AnimationDecoder::open(io::Cursor(composited), {}, usize(64)).unwrap();
+    auto frame = no_scratch.next_frame();
+    ASSERT_TRUE(frame.is_err());
+    EXPECT_TRUE(frame.unwrap_err().is_LimitExceeded());
+}
+
+TEST(WebpAnimation, DecodesVp8AndRejectsStillImages) {
+    auto decoder = liwebp::AnimationDecoder::open(io::Cursor(animated)).unwrap();
+    EXPECT_EQ(decoder.loop_count(), u32());
+    for (usize i {}; i < usize(2); ++i) {
+        auto frame = decoder.next_frame().unwrap().unwrap();
+        EXPECT_EQ(frame.info.delay_ms, u32(100));
+        EXPECT_EQ(frame.pixels.bytes().len(), usize(16));
+    }
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_none());
+    auto still = liwebp::AnimationDecoder::open(io::Cursor(lossless));
+    ASSERT_TRUE(still.is_err());
+    EXPECT_TRUE(still.unwrap_err().is_NotAnimated());
+}
