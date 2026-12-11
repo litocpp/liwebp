@@ -236,6 +236,18 @@ void inverse_dct(const CoefficientBlock& coefficients,
                  Plane                   plane,
                  int                     origin_x,
                  int                     origin_y) noexcept {
+    constexpr Coefficient zeros[15] {};
+    bool                  dc_only;
+    [[unsafe]] { dc_only = __builtin_memcmp(coefficients.data() + 1, zeros, sizeof(zeros)) == 0; }
+    if (dc_only) {
+        const int delta = (coefficients[usize()] + 4) >> 3;
+        if (delta == 0) return;
+        for (int y = 0; y < 4; ++y) {
+            auto pixels = plane.row(origin_y + y).subslice(usize(origin_x), usize(4));
+            for (usize x {}; x < usize(4); ++x) pixels[x] = sample(pixels[x] + delta);
+        }
+        return;
+    }
     array<array<int, 4>, 4> interleaved;
     for (int x = 0; x < 4; ++x) {
         const int a = coefficients[usize(x)] + coefficients[usize(x + 8)];
@@ -295,141 +307,249 @@ struct Filter {
     bool inner {};
 };
 
-constexpr auto magnitude(int value) noexcept -> int {
-    return value < 0 ? -value : value;
-}
+using FilterBytes   = rstd::simd::Simd<u8, 8>;
+using FilterSamples = rstd::simd::Simd<i16, 8>;
 
-void filter_two(mut_ref<Byte[]> pixels, int edge, int step) noexcept {
-    const int p0 = pixels[usize(edge - step)], q0 = pixels[usize(edge)];
-    const int diff = 3 * (q0 - p0) +
-                     clamp(pixels[usize(edge - 2 * step)] - pixels[usize(edge + step)], -128, 127);
-    pixels[usize(edge - step)] = sample(p0 + clamp((diff + 3) >> 3, -16, 15));
-    pixels[usize(edge)]        = sample(q0 - clamp((diff + 4) >> 3, -16, 15));
-}
+template<bool Simple, bool External>
+auto filter_lanes(auto load, auto store, Filter strength) noexcept -> bool {
+    using Samples    = FilterSamples;
+    const auto splat = [](int value) {
+        return Samples::splat(i16(value));
+    };
+    const auto abs = [](Samples value) {
+        return value.max(Samples() - value);
+    };
+    const auto bounded = [&](Samples value, int low, int high) {
+        return value.max(splat(low)).min(splat(high));
+    };
+    const auto p1 = load(-2), p0 = load(-1), q0 = load(0), q1 = load(1);
+    const auto gap        = q0 - p0;
+    const auto outer_gap  = p1 - q1;
+    const auto threshold  = splat(2 * (strength.limit + (External ? 4 : 0)) + 1);
+    auto       active     = (splat(4) * abs(gap) + abs(outer_gap)).simd_le(threshold);
+    auto       difference = splat(3) * gap + bounded(outer_gap, -128, 127);
+    if constexpr (! Simple) {
+        const auto p2 = load(-3), q2 = load(2);
+        const auto left = abs(p1 - p0), right = abs(q0 - q1);
+        const auto inner_limit = splat(strength.inner_level);
+        const auto near        = left.max(right).max(abs(p2 - p1)).max(abs(q1 - q2));
+        const auto far         = abs(load(-4) - p2).max(abs(q2 - load(3)));
+        active                 = active & near.max(far).simd_le(inner_limit);
+        if (! active.any()) return false;
 
-void filter_four(mut_ref<Byte[]> pixels, int edge, int step) noexcept {
-    const int p0 = pixels[usize(edge - step)], q0 = pixels[usize(edge)];
-    const int diff                 = 3 * (q0 - p0);
-    const int first                = clamp((diff + 4) >> 3, -16, 15);
-    const int second               = clamp((diff + 3) >> 3, -16, 15);
-    const int outer                = (first + 1) >> 1;
-    pixels[usize(edge - 2 * step)] = sample(pixels[usize(edge - 2 * step)] + outer);
-    pixels[usize(edge - step)]     = sample(p0 + second);
-    pixels[usize(edge)]            = sample(q0 - first);
-    pixels[usize(edge + step)]     = sample(pixels[usize(edge + step)] - outer);
-}
-
-void filter_six(mut_ref<Byte[]> pixels, int edge, int step) noexcept {
-    const int diff = 3 * (pixels[usize(edge)] - pixels[usize(edge - step)]) +
-                     clamp(pixels[usize(edge - 2 * step)] - pixels[usize(edge + step)], -128, 127);
-    const int clipped = clamp(diff, -128, 127);
-    for (int i = 0; i < 3; ++i) {
-        const int adjust = (9 * (3 - i) * clipped + 63) >> 7;
-        pixels[usize(edge - (i + 1) * step)] =
-            sample(pixels[usize(edge - (i + 1) * step)] + adjust);
-        pixels[usize(edge + i * step)] = sample(pixels[usize(edge + i * step)] - adjust);
-    }
-}
-
-void filter_edge(mut_ref<Byte[]> pixels,
-                 int             edge,
-                 int             step,
-                 int             advance,
-                 int             length,
-                 Filter          strength,
-                 bool            simple,
-                 bool            external) noexcept {
-    const int threshold = 2 * (strength.limit + (external ? 4 : 0)) + 1;
-    for (int i = 0; i < length; ++i) {
-        const auto pos = edge + i * advance;
-        if (4 * magnitude(pixels[usize(pos - step)] - pixels[usize(pos)]) +
-                magnitude(pixels[usize(pos - 2 * step)] - pixels[usize(pos + step)]) >
-            threshold)
-            continue;
-        if (simple) {
-            filter_two(pixels, pos, step);
-            continue;
+        const auto wide = active & left.max(right).simd_le(splat(strength.variance));
+        if constexpr (External) {
+            const auto clipped = bounded(difference, -128, 127);
+            const auto delta   = [&](int factor) {
+                return (splat(factor) * clipped + splat(63)).wrapping_shr(u64(7));
+            };
+            store(-3, p2 + wide.select(delta(9), Samples()));
+            store(-2, p1 + wide.select(delta(18), Samples()));
+            store(
+                -1,
+                p0 + wide.select(delta(27),
+                                 active.select(
+                                     bounded((difference + splat(3)).wrapping_shr(u64(3)), -16, 15),
+                                     Samples())));
+            store(
+                0,
+                q0 - wide.select(delta(27),
+                                 active.select(
+                                     bounded((difference + splat(4)).wrapping_shr(u64(3)), -16, 15),
+                                     Samples())));
+            store(1, q1 - wide.select(delta(18), Samples()));
+            store(2, q2 - wide.select(delta(9), Samples()));
+            return true;
+        } else {
+            difference       = wide.select(splat(3) * gap, difference);
+            const auto first = bounded((difference + splat(4)).wrapping_shr(u64(3)), -16, 15);
+            const auto outer = wide.select((first + splat(1)).wrapping_shr(u64(1)), Samples());
+            store(-2, p1 + outer);
+            store(1, q1 - outer);
         }
-
-        const auto edge_left = magnitude(pixels[usize(pos - 2 * step)] - pixels[usize(pos - step)]);
-        const auto edge_right = magnitude(pixels[usize(pos)] - pixels[usize(pos + step)]);
-        const auto limit      = strength.inner_level;
-        if (edge_left > limit || edge_right > limit ||
-            magnitude(pixels[usize(pos - 4 * step)] - pixels[usize(pos - 3 * step)]) > limit ||
-            magnitude(pixels[usize(pos - 3 * step)] - pixels[usize(pos - 2 * step)]) > limit ||
-            magnitude(pixels[usize(pos + step)] - pixels[usize(pos + 2 * step)]) > limit ||
-            magnitude(pixels[usize(pos + 2 * step)] - pixels[usize(pos + 3 * step)]) > limit)
-            continue;
-
-        if (edge_left > strength.variance || edge_right > strength.variance)
-            filter_two(pixels, pos, step);
-        else if (external)
-            filter_six(pixels, pos, step);
-        else
-            filter_four(pixels, pos, step);
     }
+    const auto second = bounded((difference + splat(3)).wrapping_shr(u64(3)), -16, 15);
+    const auto first  = bounded((difference + splat(4)).wrapping_shr(u64(3)), -16, 15);
+    store(-1, p0 + active.select(second, Samples()));
+    store(0, q0 - active.select(first, Samples()));
+    return true;
+}
+
+auto transpose_filter_block(const array<FilterBytes, 8>& input) noexcept -> array<FilterBytes, 8> {
+    array<FilterBytes, 8> pairs;
+    for (usize row {}; row < usize(8); row += usize(2)) {
+        const auto [low, high] = input[row].interleave(input[row + usize(1)]);
+        pairs[row]             = low;
+        pairs[row + usize(1)]  = high;
+    }
+    array<FilterBytes, 8> groups;
+    for (usize row {}; row < usize(8); row += usize(4)) {
+        for (usize half {}; half < usize(2); ++half) {
+            const auto first              = pairs[row + half];
+            const auto second             = pairs[row + half + usize(2)];
+            groups[row + half * usize(2)] = first.swizzle<0, 1, 8, 9, 2, 3, 10, 11>(second);
+            groups[row + half * usize(2) + usize(1)] =
+                first.swizzle<4, 5, 12, 13, 6, 7, 14, 15>(second);
+        }
+    }
+    array<FilterBytes, 8> result;
+    for (usize pair {}; pair < usize(4); ++pair) {
+        const auto top                     = groups[pair];
+        const auto bottom                  = groups[pair + usize(4)];
+        result[pair * usize(2)]            = top.swizzle<0, 1, 2, 3, 8, 9, 10, 11>(bottom);
+        result[pair * usize(2) + usize(1)] = top.swizzle<4, 5, 6, 7, 12, 13, 14, 15>(bottom);
+    }
+    return result;
+}
+
+template<bool Simple, bool External, bool Vertical>
+void filter_edge(Plane plane, int edge, Filter strength) noexcept {
+    const auto row = [&](int offset) {
+        [[unsafe]] {
+            return reinterpret_cast<rstd::byte*>(plane.pixels.as_raw_ptr() + edge +
+                                                 offset * plane.stride);
+        }
+    };
+    if constexpr (Vertical) {
+        array<FilterBytes, 8> rows;
+        for (int i = 0; i < 8; ++i) {
+            [[unsafe]] { rows[usize(i)] = FilterBytes::load_unaligned(row(i) - 4); }
+        }
+        auto       lanes = transpose_filter_block(rows);
+        const auto load  = [&](int offset) {
+            return lanes[usize(offset + 4)].saturating_cast<i16>();
+        };
+        const auto store = [&](int offset, FilterSamples values) {
+            lanes[usize(offset + 4)] = values.saturating_cast<u8>();
+        };
+        if (! filter_lanes<Simple, External>(load, store, strength)) return;
+        rows = transpose_filter_block(lanes);
+        for (int i = 0; i < 8; ++i) {
+            [[unsafe]] { rows[usize(i)].store_unaligned(row(i) - 4); }
+        }
+    } else {
+        const auto load = [&](int offset) {
+            return FilterBytes::load_unaligned(row(offset)).template saturating_cast<i16>();
+        };
+        const auto store = [&](int offset, FilterSamples values) {
+            values.saturating_cast<u8>().store_unaligned(row(offset));
+        };
+        filter_lanes<Simple, External>(load, store, strength);
+    }
+}
+
+template<int Block, bool Vertical>
+void filter_block_edges(Plane plane, int x, int y, Filter filter, bool simple) noexcept {
+    const auto first   = y * plane.stride + x;
+    const auto step    = Vertical ? 1 : plane.stride;
+    const auto advance = Vertical ? plane.stride : 1;
+    const auto edge    = [&]<bool Simple, bool External>(int start) {
+        for (int i = 0; i < Block; i += 8)
+            filter_edge<Simple, External, Vertical>(plane, start + i * advance, filter);
+    };
+    const auto row = [&]<bool Simple>() {
+        if ((Vertical ? x : y) > 0) edge.template operator()<Simple, true>(first);
+        if (filter.inner) {
+            for (int i = 4; i < Block; i += 4)
+                edge.template operator()<Simple, false>(first + i * step);
+        }
+    };
+    if (simple)
+        row.template operator()<true>();
+    else
+        row.template operator()<false>();
 }
 
 template<int Block>
 void filter_vertical(Plane plane, int x, int y, Filter filter, bool simple) noexcept {
-    const auto first = y * plane.stride + x;
-    if (x > 0) filter_edge(plane.pixels, first, 1, plane.stride, Block, filter, simple, true);
-    if (filter.inner) {
-        for (int i = 4; i < Block; i += 4)
-            filter_edge(plane.pixels, first + i, 1, plane.stride, Block, filter, simple, false);
-    }
+    filter_block_edges<Block, true>(plane, x, y, filter, simple);
 }
 
 template<int Block>
 void filter_horizontal(Plane plane, int x, int y, Filter filter, bool simple) noexcept {
-    const auto first = y * plane.stride + x;
-    if (y > 0) filter_edge(plane.pixels, first, plane.stride, 1, Block, filter, simple, true);
-    if (filter.inner) {
-        for (int i = 4; i < Block; i += 4)
-            filter_edge(plane.pixels,
-                        first + i * plane.stride,
-                        plane.stride,
-                        1,
-                        Block,
-                        filter,
-                        simple,
-                        false);
-    }
+    filter_block_edges<Block, false>(plane, x, y, filter, simple);
 }
 
-auto interpolate_chroma(Plane plane, int x, int x_neighbor, int y, int y_neighbor) noexcept -> u8 {
-    const auto center = plane.row(y);
-    const auto other  = plane.row(y_neighbor);
-    return u8(static_cast<Byte>((9 * center[usize(x)] + 3 * center[usize(x_neighbor)] +
-                                 3 * other[usize(x)] + other[usize(x_neighbor)] + 8) >>
-                                4));
+struct ChromaRow {
+    slice<Byte> u, v;
+
+    auto packed(usize x) const noexcept -> unsigned {
+        // The interpolation sums fit in 12 bits per channel, with room between channels.
+        return unsigned(u[x]) | (unsigned(v[x]) << 16);
+    }
+};
+
+struct RgbRow {
+    slice<Byte>   luma;
+    mut_ref<u8[]> pixels;
+
+    void write(usize x, unsigned chroma) const noexcept {
+        const auto rgb = licolor::ycbcr601_limited_range_to_rgb8(
+            u8(luma[x]), u8(static_cast<Byte>(chroma)), u8(static_cast<Byte>(chroma >> 16)));
+        const auto offset         = x * usize(4);
+        pixels[offset]            = rgb.red;
+        pixels[offset + usize(1)] = rgb.green;
+        pixels[offset + usize(2)] = rgb.blue;
+    }
+};
+
+template<bool paired>
+void upsample_rows(RgbRow top, RgbRow bottom, ChromaRow upper, ChromaRow lower) noexcept {
+    constexpr unsigned round2      = 0x00020002u;
+    constexpr unsigned round4      = 0x00080008u;
+    const auto         width       = top.luma.len();
+    auto               u           = upper.packed(usize());
+    auto               l           = lower.packed(usize());
+    auto               prev_top    = 3 * u + l;
+    auto               prev_bottom = u + 3 * l;
+    top.write(usize(), (prev_top + round2) >> 2);
+    if constexpr (paired) bottom.write(usize(), (prev_bottom + round2) >> 2);
+
+    const auto last = (width - usize(1)) / usize(2);
+    for (usize x(1); x <= last; ++x) {
+        u                   = upper.packed(x);
+        l                   = lower.packed(x);
+        const auto next_top = 3 * u + l;
+        const auto left     = x * usize(2) - usize(1);
+        top.write(left, (3 * prev_top + next_top + round4) >> 4);
+        top.write(left + usize(1), (prev_top + 3 * next_top + round4) >> 4);
+        prev_top = next_top;
+        if constexpr (paired) {
+            const auto next_bottom = u + 3 * l;
+            bottom.write(left, (3 * prev_bottom + next_bottom + round4) >> 4);
+            bottom.write(left + usize(1), (prev_bottom + 3 * next_bottom + round4) >> 4);
+            prev_bottom = next_bottom;
+        }
+    }
+    if (width % usize(2) == usize()) {
+        top.write(width - usize(1), (prev_top + round2) >> 2);
+        if constexpr (paired) bottom.write(width - usize(1), (prev_bottom + round2) >> 2);
+    }
 }
 
 void output_rgb(Plane                 y_plane,
                 Plane                 u_plane,
                 Plane                 v_plane,
                 licolor::PixelViewMut output) noexcept {
-    const int  width     = static_cast<int>(output.width.to_primitive());
+    const auto width     = usize(output.width.to_primitive());
     const int  height    = static_cast<int>(output.height.to_primitive());
-    const int  last_x    = (width - 1) / 2;
-    const int  last_y    = (height - 1) / 2;
     const auto stride    = output.stride;
-    const auto row_bytes = usize(width) * usize(4);
-    for (int y = 0; y < height; ++y) {
-        const auto luma   = y_plane.row(y);
-        auto       row    = output.bytes.subslice(usize(y) * stride, row_bytes);
-        const int  cy     = y / 2;
-        const int  near_y = clamp(cy + (y % 2 ? 1 : -1), 0, last_y);
-        for (int x = 0; x < width; ++x) {
-            const int  cx     = x / 2;
-            const int  near_x = clamp(cx + (x % 2 ? 1 : -1), 0, last_x);
-            const auto u      = interpolate_chroma(u_plane, cx, near_x, cy, near_y);
-            const auto v      = interpolate_chroma(v_plane, cx, near_x, cy, near_y);
-            const auto rgb    = licolor::ycbcr601_limited_range_to_rgb8(u8(luma[usize(x)]), u, v);
-            row[usize(4 * x)] = rgb.red;
-            row[usize(4 * x + 1)] = rgb.green;
-            row[usize(4 * x + 2)] = rgb.blue;
-        }
+    const auto row_bytes = width * usize(4);
+    const auto rgb       = [&](int row) {
+        return RgbRow { y_plane.row(row).as_ref().subslice(usize(), width),
+                        output.bytes.subslice(usize(row) * stride, row_bytes) };
+    };
+    const auto chroma = [&](int row) {
+        return ChromaRow { u_plane.row(row).as_ref(), v_plane.row(row).as_ref() };
+    };
+    const auto first = chroma(0);
+    upsample_rows<false>(rgb(0), {}, first, first);
+    for (int y = 1; y + 1 < height; y += 2) {
+        upsample_rows<true>(rgb(y), rgb(y + 1), chroma(y / 2), chroma(y / 2 + 1));
+    }
+    if ((height & 1) == 0) {
+        const auto last = chroma(height / 2 - 1);
+        upsample_rows<false>(rgb(height - 1), {}, last, last);
     }
 }
 } // namespace liwebp

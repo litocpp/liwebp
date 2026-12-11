@@ -20,29 +20,52 @@ constexpr unsigned unset_symbol  = cached_colors + 2048;
 constexpr Word     opaque_black  = 0xff000000u;
 
 class Bits {
-    slice<u8> bytes_;
-    usize     next_ {};
-    Word      cache_ {};
-    unsigned  buffered_ {};
-    bool      eof_ {};
+    slice<u8>      bytes_;
+    usize          next_ {};
+    rstd::uint64_t cache_ {};
+    unsigned       buffered_ {};
+    bool           eof_ {};
 
 public:
     explicit Bits(slice<u8> bytes): bytes_(bytes) {}
 
+    auto ensure(unsigned count) noexcept -> bool {
+        if (buffered_ >= count) return true;
+        if (bytes_.len() - next_ >= usize(4)) {
+            Word word;
+            [[unsafe]] {
+                __builtin_memcpy(&word, bytes_.as_raw_ptr() + next_.to_primitive(), sizeof(word));
+            }
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+            word = __builtin_bswap32(word);
+#endif
+            cache_ |= rstd::uint64_t(word) << buffered_;
+            buffered_ += 32;
+            next_ += usize(4);
+        } else {
+            while (buffered_ < count && next_ < bytes_.len()) {
+                cache_ |= rstd::uint64_t(bytes_[next_++].to_primitive()) << buffered_;
+                buffered_ += 8;
+            }
+        }
+        return buffered_ >= count;
+    }
+
+    auto peek() const noexcept -> unsigned { return static_cast<Word>(cache_); }
+    void consume(unsigned count) noexcept {
+        cache_ >>= count;
+        buffered_ -= count;
+    }
+
     // VP8L numeric fields are least-significant bit first.
     auto read(unsigned count) noexcept -> unsigned {
-        while (buffered_ < count && next_ < bytes_.len()) {
-            cache_ |= Word(bytes_[next_++].to_primitive()) << buffered_;
-            buffered_ += 8;
-        }
-        if (buffered_ < count) {
+        if (! ensure(count)) {
             eof_ = true;
             return 0;
         }
         const auto mask   = (Word(1) << count) - 1;
-        const auto result = cache_ & mask;
-        cache_ >>= count;
-        buffered_ -= count;
+        const auto result = peek() & mask;
+        consume(count);
         return result;
     }
 
@@ -127,12 +150,30 @@ auto read_lengths(Bits& bits, mut_ref<unsigned[]> output) -> WebpResult<empty> {
 }
 
 struct PrefixCode {
+    static constexpr unsigned lookup_bits = 8;
+    static constexpr unsigned symbol_bits = 12;
+    static constexpr unsigned symbol_mask = (1u << symbol_bits) - 1;
+    static_assert(unset_symbol <= symbol_mask);
+
     WorkingBuffer<u16> symbols;
     Huffman            code;
     unsigned           singleton = unset_symbol;
 
-    auto read(Bits& bits) const -> WebpResult<unsigned> {
+    auto table_size() const noexcept -> usize {
+        if (singleton != unset_symbol) return usize();
+        return usize(1u << rstd::cmp::min(lookup_bits, code.max_length()));
+    }
+
+    auto read(Bits& bits, slice<u16> table) const -> WebpResult<unsigned> {
         if (singleton != unset_symbol) return Ok(singleton);
+        if (! table.is_empty() && bits.ensure(lookup_bits)) {
+            const auto entry = table[usize(bits.peek()) & (table.len() - usize(1))].to_primitive();
+            const auto used  = unsigned(entry >> symbol_bits);
+            if (used != 0) {
+                bits.consume(used);
+                return Ok(unsigned(entry & symbol_mask));
+            }
+        }
         return read_symbol(bits, code);
     }
 };
@@ -169,13 +210,61 @@ struct PrefixGroups {
     unsigned                   tile_width = 0;
     unsigned                   tile_bits  = 0;
 
-    auto at(unsigned x, unsigned y) const noexcept -> const PrefixGroup& {
-        if (tile_bits == 0) return groups.values[usize()];
+    auto index_at(unsigned x, unsigned y) const noexcept -> usize {
         const auto index = (y >> tile_bits) * tile_width + (x >> tile_bits);
-        const auto group = selectors.values[usize(index)].to_primitive();
-        return groups.values[usize(group)];
+        return usize(selectors.values[usize(index)].to_primitive());
     }
 };
+
+using PrefixLookupGroup = array<slice<u16>, 5>;
+
+struct PrefixLookups {
+    WorkingBuffer<u16>               entries;
+    WorkingBuffer<PrefixLookupGroup> groups;
+};
+
+void fill_prefix_lookup(const Huffman& code, mut_ref<u16[]> table) noexcept {
+    const auto max_length = rstd::cmp::min(PrefixCode::lookup_bits, code.max_length());
+    for (unsigned length = 1; length <= max_length; ++length) {
+        const auto stride = 1u << length;
+        for (unsigned prefix = 0; prefix < stride; ++prefix) {
+            const auto reversed =
+                usize(unsigned(__builtin_bitreverse16(static_cast<rstd::uint16_t>(prefix))) >>
+                      (16 - length));
+            if (table[reversed] != u16()) continue;
+            const auto symbol = code.lookup(length, prefix);
+            if (symbol.is_none()) continue;
+            const auto entry = u16((length << PrefixCode::symbol_bits) | symbol->to_primitive());
+            for (auto index = reversed; index < table.len(); index += usize(stride))
+                table[index] = entry;
+        }
+    }
+}
+
+auto make_prefix_lookups(slice<PrefixGroup> model, WorkingBudget& budget) -> PrefixLookups {
+    usize count {};
+    for (const auto& group : model)
+        for (const auto& code : group.codes) count += code.table_size();
+    if (count == usize()) return {};
+    auto entries = make_working_buffer<u16>(budget, count);
+    if (entries.is_err()) return {};
+    auto groups = make_working_buffer<PrefixLookupGroup>(budget, model.len());
+    if (groups.is_err()) return {};
+    PrefixLookups lookups { entries.unwrap(), groups.unwrap() };
+    usize         offset {};
+    for (usize group {}; group < model.len(); ++group) {
+        for (usize channel {}; channel < usize(5); ++channel) {
+            const auto& code = model[group].codes[channel];
+            const auto  size = code.table_size();
+            if (size == usize()) continue;
+            auto table = lookups.entries.values.deref_mut().subslice(offset, size);
+            fill_prefix_lookup(code.code, table);
+            lookups.groups.values[group][channel] = table.as_ref();
+            offset += size;
+        }
+    }
+    return lookups;
+}
 
 auto subsample(unsigned size, unsigned bits) noexcept -> unsigned {
     return (size + (1u << bits) - 1) >> bits;
@@ -286,12 +375,12 @@ auto channel(Word pixel, unsigned shift) noexcept -> unsigned {
     return (pixel >> shift) & 255u;
 }
 
-auto read_literal(Bits& bits, const PrefixGroup& group, unsigned green) -> WebpResult<u32> {
-    auto red = group.codes[usize(1)].read(bits);
+auto read_literal(auto read, unsigned green) -> WebpResult<u32> {
+    auto red = read(usize(1));
     if (red.is_err()) return Err(red.unwrap_err());
-    auto blue = group.codes[usize(2)].read(bits);
+    auto blue = read(usize(2));
     if (blue.is_err()) return Err(blue.unwrap_err());
-    auto alpha = group.codes[usize(3)].read(bits);
+    auto alpha = read(usize(3));
     if (alpha.is_err()) return Err(alpha.unwrap_err());
     return Ok(u32(argb(alpha.unwrap(), red.unwrap(), green, blue.unwrap())));
 }
@@ -319,9 +408,13 @@ auto read_entropy_image(Bits&          bits,
     auto output        = image.unwrap();
     auto cache_storage = make_working_buffer<u32>(budget, usize(cache_size));
     if (cache_storage.is_err()) return Err(cache_storage.unwrap_err());
-    auto cache    = cache_storage.unwrap();
-    auto position = usize();
-    auto emit     = [&](u32 pixel) {
+    auto cache = cache_storage.unwrap();
+    // Small images finish before the prefix tables can pay for construction.
+    const auto lookups  = size < usize(512)
+                              ? PrefixLookups {}
+                              : make_prefix_lookups(model.groups.values.as_slice(), budget);
+    auto       position = usize();
+    auto       emit     = [&](u32 pixel) {
         output.values[position++] = pixel;
         if (cache_bits != 0) {
             const Word hash = pixel.to_primitive() * Word(0x1e35a7bdu);
@@ -329,31 +422,49 @@ auto read_entropy_image(Bits&          bits,
         }
     };
 
+    const auto tile_pixels = 1u << model.tile_bits;
     while (position < size) {
-        const auto  index   = static_cast<unsigned>(position.to_primitive());
-        const auto& group   = model.at(index % width, index / width);
-        auto        decoded = group.codes[usize(0)].read(bits);
-        if (decoded.is_err()) return Err(decoded.unwrap_err());
-        const auto symbol = decoded.unwrap();
-        if (symbol < literals) {
-            auto pixel = read_literal(bits, group, symbol);
-            if (pixel.is_err()) return Err(pixel.unwrap_err());
-            emit(pixel.unwrap());
-        } else if (symbol < cached_colors) {
-            const auto count = usize(prefix_value(bits, symbol - literals));
-            if (bits.eof()) return Err(Error::UnexpectedEof());
-            auto decoded_distance = group.codes[usize(4)].read(bits);
-            if (decoded_distance.is_err()) return Err(decoded_distance.unwrap_err());
-            const auto distance =
-                pixel_distance(width, prefix_value(bits, decoded_distance.unwrap()));
-            if (bits.eof()) return Err(Error::UnexpectedEof());
-            if (distance > position || count > size - position) return Err(Error::InvalidData());
-            const auto end = position + count;
-            while (position < end) emit(output.values[position - distance]);
-        } else {
-            const auto index = symbol - cached_colors;
-            if (index >= cache_size) return Err(Error::InvalidData());
-            emit(cache.values[usize(index)]);
+        usize group_index {};
+        auto  tile_end = size;
+        if (model.tile_bits != 0) {
+            const auto index     = static_cast<unsigned>(position.to_primitive());
+            const auto x         = index % width;
+            group_index          = model.index_at(x, index / width);
+            const auto remaining = tile_pixels - (x & (tile_pixels - 1));
+            tile_end             = position + usize(rstd::cmp::min(width - x, remaining));
+        }
+        const auto& group = model.groups.values[group_index];
+        auto        read  = [&](usize channel) {
+            const auto table = lookups.groups.values.is_empty()
+                                   ? slice<u16> {}
+                                   : lookups.groups.values[group_index][channel];
+            return group.codes[channel].read(bits, table);
+        };
+        while (position < tile_end) {
+            auto decoded = read(usize(0));
+            if (decoded.is_err()) return Err(decoded.unwrap_err());
+            const auto symbol = decoded.unwrap();
+            if (symbol < literals) {
+                auto pixel = read_literal(read, symbol);
+                if (pixel.is_err()) return Err(pixel.unwrap_err());
+                emit(pixel.unwrap());
+            } else if (symbol < cached_colors) {
+                const auto count = usize(prefix_value(bits, symbol - literals));
+                if (bits.eof()) return Err(Error::UnexpectedEof());
+                auto decoded_distance = read(usize(4));
+                if (decoded_distance.is_err()) return Err(decoded_distance.unwrap_err());
+                const auto distance =
+                    pixel_distance(width, prefix_value(bits, decoded_distance.unwrap()));
+                if (bits.eof()) return Err(Error::UnexpectedEof());
+                if (distance > position || count > size - position)
+                    return Err(Error::InvalidData());
+                const auto end = position + count;
+                while (position < end) emit(output.values[position - distance]);
+            } else {
+                const auto index = symbol - cached_colors;
+                if (index >= cache_size) return Err(Error::InvalidData());
+                emit(cache.values[usize(index)]);
+            }
         }
     }
     return Ok(rstd::move(output));
@@ -400,24 +511,49 @@ auto clamped_predictor(Word left, Word top, Word diagonal) noexcept -> Word {
     return result;
 }
 
-auto predictor(unsigned mode, Word left, Word top, Word top_left, Word top_right) noexcept -> Word {
-    switch (mode) {
+template<unsigned Mode>
+auto predictor(slice<u32> pixels, usize above, Word left) noexcept -> Word {
+    const auto top = [&] {
+        return pixels[above].to_primitive();
+    };
+    const auto top_left = [&] {
+        return pixels[above - usize(1)].to_primitive();
+    };
+    // The sample after the upper row is the already restored first pixel of this row.
+    const auto top_right = [&] {
+        return pixels[above + usize(1)].to_primitive();
+    };
+    switch (Mode) {
     case 1: return left;
-    case 2: return top;
-    case 3: return top_right;
-    case 4: return top_left;
-    case 5: return average(average(left, top_right), top);
-    case 6: return average(left, top_left);
-    case 7: return average(left, top);
-    case 8: return average(top_left, top);
-    case 9: return average(top, top_right);
-    case 10: return average(average(left, top_left), average(top, top_right));
-    case 11: return select_pixel(left, top, top_left);
-    case 12: return clamped_predictor<false>(left, top, top_left);
-    case 13: return clamped_predictor<true>(left, top, top_left);
+    case 2: return top();
+    case 3: return top_right();
+    case 4: return top_left();
+    case 5: return average(average(left, top_right()), top());
+    case 6: return average(left, top_left());
+    case 7: return average(left, top());
+    case 8: return average(top_left(), top());
+    case 9: return average(top(), top_right());
+    case 10: return average(average(left, top_left()), average(top(), top_right()));
+    case 11: return select_pixel(left, top(), top_left());
+    case 12: return clamped_predictor<false>(left, top(), top_left());
+    case 13: return clamped_predictor<true>(left, top(), top_left());
     default: return opaque_black;
     }
 }
+
+template<unsigned Mode>
+void restore_prediction(mut_ref<u32[]> pixels, usize output, usize above, usize count) noexcept {
+    auto left = pixels[output - usize(1)].to_primitive();
+    for (usize i {}; i < count; ++i) {
+        const auto guess   = predictor<Mode>(pixels.as_ref(), above + i, left);
+        left               = add_pixels(pixels[output + i].to_primitive(), guess);
+        pixels[output + i] = u32(left);
+    }
+}
+
+constexpr auto prediction_kernels = []<rstd::size_t... I>(rstd::mtp::index_sequence<I...>) {
+    return array<decltype(&restore_prediction<0>), sizeof...(I)> { &restore_prediction<I>... };
+}(rstd::mtp::make_index_sequence<14> {});
 
 enum class TransformKind : unsigned
 {
@@ -435,9 +571,10 @@ struct Transform {
 };
 
 void inverse_predictor(mut_ref<u32[]> pixels, const Transform& transform, unsigned height) {
-    const auto width = transform.width;
-    const auto tiles = subsample(width, transform.bits);
-    pixels[usize()]  = u32(add_pixels(pixels[usize()].to_primitive(), opaque_black));
+    const auto width      = transform.width;
+    const auto tile_width = 1u << transform.bits;
+    const auto tiles      = subsample(width, transform.bits);
+    pixels[usize()]       = u32(add_pixels(pixels[usize()].to_primitive(), opaque_black));
     for (unsigned x = 1; x < width; ++x) {
         const auto i = usize(x);
         pixels[i] = u32(add_pixels(pixels[i].to_primitive(), pixels[i - usize(1)].to_primitive()));
@@ -446,45 +583,55 @@ void inverse_predictor(mut_ref<u32[]> pixels, const Transform& transform, unsign
         const auto row   = usize(y * width);
         const auto upper = row - usize(width);
         pixels[row] = u32(add_pixels(pixels[row].to_primitive(), pixels[upper].to_primitive()));
-        for (unsigned x = 1; x < width; ++x) {
-            const auto i     = row + usize(x);
-            const auto u     = upper + usize(x);
-            const auto t     = usize((y >> transform.bits) * tiles + (x >> transform.bits));
-            const auto mode  = channel(transform.image.values[t].to_primitive(), 8);
-            const auto guess = predictor(mode,
-                                         pixels[i - usize(1)].to_primitive(),
-                                         pixels[u].to_primitive(),
-                                         pixels[u - usize(1)].to_primitive(),
-                                         pixels[u + usize(1)].to_primitive());
-            pixels[i]        = u32(add_pixels(pixels[i].to_primitive(), guess));
+        auto tile   = (y >> transform.bits) * tiles;
+        for (unsigned x = 1; x < width; ++tile) {
+            const auto end  = rstd::cmp::min(width, (x & ~(tile_width - 1)) + tile_width);
+            const auto mode = channel(transform.image.values[usize(tile)].to_primitive(), 8);
+            [[unsafe]] {
+                prediction_kernels[usize(mode)](
+                    pixels, row + usize(x), upper + usize(x), usize(end - x));
+            }
+            x = end;
         }
     }
 }
 
-auto color_delta(unsigned multiplier, unsigned channel) noexcept -> int {
-    auto signed_byte = [](unsigned value) {
-        return static_cast<int>(value) - (value >= 128 ? 256 : 0);
-    };
-    return (signed_byte(multiplier) * signed_byte(channel)) >> 5;
+auto signed_byte(unsigned value) noexcept -> int {
+    return static_cast<int>(value ^ 128u) - 128;
+}
+
+struct ColorMultipliers {
+    int green_to_red;
+    int green_to_blue;
+    int red_to_blue;
+};
+
+void restore_color(mut_ref<u32[]> pixels, ColorMultipliers multipliers) noexcept {
+    for (usize i {}; i < pixels.len(); ++i) {
+        const auto p = pixels[i].to_primitive();
+        const auto g = signed_byte(channel(p, 8));
+        const auto r =
+            (static_cast<int>(channel(p, 16)) + ((multipliers.green_to_red * g) >> 5)) & 255;
+        const auto b = (static_cast<int>(channel(p, 0)) + ((multipliers.green_to_blue * g) >> 5) +
+                        ((multipliers.red_to_blue * signed_byte(static_cast<unsigned>(r))) >> 5)) &
+                       255;
+        pixels[i]    = u32((p & 0xff00ff00u) | (Word(r) << 16) | Word(b));
+    }
 }
 
 void inverse_color(mut_ref<u32[]> pixels, const Transform& transform, unsigned height) {
-    const auto width = transform.width;
-    const auto tiles = subsample(width, transform.bits);
+    const auto width      = transform.width;
+    const auto tile_width = 1u << transform.bits;
+    const auto tiles      = subsample(width, transform.bits);
     for (unsigned y = 0; y < height; ++y) {
-        for (unsigned x = 0; x < width; ++x) {
-            const auto i           = usize(y * width + x);
-            const auto t           = usize((y >> transform.bits) * tiles + (x >> transform.bits));
-            const auto multipliers = transform.image.values[t].to_primitive();
-            const auto p           = pixels[i].to_primitive();
-            const auto g           = channel(p, 8);
-            const auto r =
-                (static_cast<int>(channel(p, 16)) + color_delta(channel(multipliers, 0), g)) & 255;
-            const auto b =
-                (static_cast<int>(channel(p, 0)) + color_delta(channel(multipliers, 8), g) +
-                 color_delta(channel(multipliers, 16), static_cast<unsigned>(r))) &
-                255;
-            pixels[i] = u32((p & 0xff00ff00u) | (Word(r) << 16) | Word(b));
+        auto tile = (y >> transform.bits) * tiles;
+        for (unsigned x = 0; x < width; x += tile_width, ++tile) {
+            const auto count  = rstd::cmp::min(tile_width, width - x);
+            const auto packed = transform.image.values[usize(tile)].to_primitive();
+            restore_color(pixels.subslice(usize(y * width + x), usize(count)),
+                          { signed_byte(channel(packed, 0)),
+                            signed_byte(channel(packed, 8)),
+                            signed_byte(channel(packed, 16)) });
         }
     }
 }

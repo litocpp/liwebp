@@ -361,3 +361,35 @@ TEST(WebpAnimation, DecodesVp8AndRejectsStillImages) {
     ASSERT_TRUE(still.is_err());
     EXPECT_TRUE(still.unwrap_err().is_NotAnimated());
 }
+
+TEST(Webp, LosslessPredictorCrossesTilesAndUsesTopRightAtRowEnd) {
+    constexpr auto data    = "\x52\x49\x46\x46\x20\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c"
+                             "\x13\x00\x00\x00\x2f\x08\x00\x01\x10\x81\x0f\x2c\x44\xf4\x3f\x54"
+                             "\x14\xb9\x40\x35\x2f\x4a\x00\x00"_bytes;
+    auto           decoded = liwebp::decode(data);
+    ASSERT_TRUE(decoded.is_ok());
+    const auto image = decoded.unwrap();
+    ASSERT_EQ(image.header.width, u32(9));
+    ASSERT_EQ(image.header.height, u32(5));
+    const auto pixels = image.pixels.bytes();
+    EXPECT_EQ(pixels.subslice(usize((1 * 9 + 3) * 4), usize(8)),
+              "\x80\xb0\x64\xef\xc0\x78\x4a\x17"_bytes);
+    EXPECT_EQ(pixels.subslice(usize((1 * 9 + 8) * 4), usize(4)), "\xc0\x58\xb2\x77"_bytes);
+    EXPECT_EQ(pixels.subslice(usize((4 * 9 + 8) * 4), usize(4)), "\xc0\x78\x4a\x17"_bytes);
+}
+
+TEST(Webp, LosslessColorWrapsSignedMultipliersThroughTileTail) {
+    constexpr auto data    = "\x52\x49\x46\x46\x24\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x4c"
+                             "\x18\x00\x00\x00\x2f\x08\x00\x01\x10\x83\xff\x05\xfe\x67\xf0\x7f"
+                             "\x80\xfd\x0f\x1c\xc7\x51\xe4\x02\xd5\xbc\x28\x01"_bytes;
+    auto           decoded = liwebp::decode(data);
+    ASSERT_TRUE(decoded.is_ok());
+    const auto image = decoded.unwrap();
+    ASSERT_EQ(image.header.width, u32(9));
+    ASSERT_EQ(image.header.height, u32(5));
+    const auto pixels = image.pixels.bytes();
+    EXPECT_EQ(pixels.subslice(usize((1 * 9 + 3) * 4), usize(8)),
+              "\x61\xc8\xc5\x28\x20\xc8\x47\x28"_bytes);
+    EXPECT_EQ(pixels.subslice(usize((1 * 9 + 8) * 4), usize(4)), "\x61\xc8\xc5\x28"_bytes);
+    EXPECT_EQ(pixels.subslice(usize((4 * 9 + 8) * 4), usize(4)), "\x20\xc8\x47\x28"_bytes);
+}

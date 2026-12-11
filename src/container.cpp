@@ -212,6 +212,14 @@ auto decode_alpha(RiffReader&           reader,
     const auto width   = usize(header.width.to_primitive());
     const auto height  = usize(header.height.to_primitive());
     if (method == 0 && payload.len() < width * height) return Err(Error::InvalidData());
+    if (method == 0 && filter == 0) {
+        for (usize y {}; y < height; ++y) {
+            auto       row   = output.bytes.subslice(y * output.stride, width * usize(4));
+            const auto alpha = payload.subslice(y * width, width);
+            for (usize x {}; x < width; ++x) row[x * usize(4) + usize(3)] = alpha[x];
+        }
+        return Ok(empty {});
+    }
     WorkingBuffer<u32> argb;
     if (method == 1) {
         auto decoded = decode_vp8l(payload, header, budget);
