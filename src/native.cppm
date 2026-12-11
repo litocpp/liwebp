@@ -32,7 +32,7 @@ public:
 };
 
 class WorkingBudget {
-    usize remaining_;
+    usize                        remaining_;
     rstd::alloc::SharedAllocator allocator_;
     friend class WorkingReservation;
 
@@ -56,7 +56,7 @@ inline void WorkingReservation::release() noexcept {
 
 template<typename T>
 struct WorkingBuffer {
-    WorkingReservation   reservation;
+    WorkingReservation                                 reservation;
     ::alloc::vec::Vec<T, rstd::alloc::SharedAllocator> values;
 };
 

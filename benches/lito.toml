@@ -1,0 +1,22 @@
+[package]
+name = "liwebp-bench"
+version = "0.1.0"
+
+[[bench]]
+name = "liwebp-bench"
+sources = ["webp.cpp"]
+
+[profile.base]
+safety = true
+exceptions = false
+rtti = false
+
+[dependencies]
+liwebp = { path = ".." }
+rstd-bench = { version = "0.1.18" }
+
+[external-dependencies.pkg-config.libwebp]
+module = "libwebp"
+
+[external-dependencies.pkg-config.libwebpdemux]
+module = "libwebpdemux"
