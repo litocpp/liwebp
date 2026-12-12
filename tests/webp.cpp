@@ -393,3 +393,49 @@ TEST(Webp, LosslessColorWrapsSignedMultipliersThroughTileTail) {
     EXPECT_EQ(pixels.subslice(usize((1 * 9 + 8) * 4), usize(4)), "\x61\xc8\xc5\x28"_bytes);
     EXPECT_EQ(pixels.subslice(usize((4 * 9 + 8) * 4), usize(4)), "\x20\xc8\x47\x28"_bytes);
 }
+
+TEST(Webp, CollectsTrailingExifWithoutChangingRowOrder) {
+    auto  metadata = limediameta::Metadata::collect(26_usize).unwrap();
+    usize position {};
+    auto  decoder = liwebp::StreamDecoder::open(
+                        FragmentedInput { alpha, mut_ref<usize>::from_ref(position), 1_usize },
+                        { .metadata = metadata })
+                        .unwrap();
+    EXPECT_TRUE(metadata.exif().unwrap().is_none());
+    auto image = rstd::move(decoder).decode().unwrap();
+    EXPECT_EQ(image.pixels.bytes(), alpha_pixels);
+    EXPECT_EQ(position, alpha.len());
+    auto exif = metadata.exif().unwrap().unwrap();
+    EXPECT_EQ(*exif.orientation(), 6_u16);
+
+    auto too_small = limediameta::Metadata::collect(25_usize).unwrap();
+    EXPECT_TRUE(liwebp::decode(alpha, { .metadata = too_small }).unwrap_err().is_LimitExceeded());
+    EXPECT_TRUE(too_small.exif().unwrap().is_none());
+}
+
+TEST(WebpAnimation, CollectsPaddedXmpAndPrefixedExifOnlyAtRiffLevel) {
+    using limediameta::PacketKind;
+    Vec<u8> bytes;
+    bytes.extend_from_slice(animated.subslice(0_usize, 30_usize));
+    bytes[20_usize] = 0x0e_u8;
+    bytes.extend_from_slice("XMP \x03\0\0\0abc\0"_bytes);
+    bytes.extend_from_slice(animated.subslice(30_usize, animated.len() - 30_usize));
+    bytes.extend_from_slice("EXIF\x20\0\0\0"
+                            "Exif\0\0"_bytes);
+    bytes.extend_from_slice(alpha.subslice(alpha.len() - 26_usize, 26_usize));
+    bytes.extend_from_slice("XMP \x01\0\0\0Z\0"_bytes);
+    const auto length = (bytes.len() - 8_usize).as_cast<u32>().to_le_bytes();
+    rstd::slice_::copy_from_slice(bytes.deref_mut().subslice(4_usize, 4_usize), length.as_slice());
+    auto metadata = limediameta::Metadata::collect(26_usize).unwrap();
+    auto decoder =
+        liwebp::AnimationDecoder::open(io::Cursor(bytes.as_slice()), { .metadata = metadata })
+            .unwrap();
+    EXPECT_EQ(*metadata.bytes(PacketKind::Xmp), "abc"_bytes);
+    EXPECT_TRUE(metadata.exif().unwrap().is_none());
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_some());
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_some());
+    EXPECT_TRUE(decoder.next_frame().unwrap().is_none());
+    EXPECT_EQ(*metadata.bytes(PacketKind::Xmp), "abc"_bytes);
+    auto exif = metadata.exif().unwrap().unwrap();
+    EXPECT_EQ(*exif.orientation(), 6_u16);
+}

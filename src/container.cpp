@@ -26,6 +26,7 @@ enum class ChunkKind
 
 struct Chunk {
     ChunkKind kind;
+    unsigned  tag;
     usize     size;
     usize     padding;
 };
@@ -84,8 +85,9 @@ auto chunk_kind(unsigned tag) noexcept -> ChunkKind {
 }
 
 struct RiffReader {
-    ReadBox input;
-    usize   remaining;
+    ReadBox               input;
+    usize                 remaining;
+    limediameta::Metadata metadata {};
 
     auto read(mut_ref<u8[]> bytes) -> WebpResult<empty> {
         if (bytes.len() > remaining) return Err(Error::InvalidData());
@@ -102,7 +104,8 @@ struct RiffReader {
         const auto size    = usize(le32(bytes, usize(4)));
         const auto padding = size % usize(2);
         if (size > remaining || padding > remaining - size) return Err(Error::InvalidData());
-        return Ok(Chunk { chunk_kind(le32(bytes, usize())), size, padding });
+        const auto tag = le32(bytes, usize());
+        return Ok(Chunk { chunk_kind(tag), tag, size, padding });
     }
 
     auto skip(usize size) -> WebpResult<empty> {
@@ -113,6 +116,42 @@ struct RiffReader {
             if (skipped.is_err()) return skipped;
             size -= count;
         }
+        return Ok(empty {});
+    }
+
+    auto read_extra(Chunk chunk) -> WebpResult<empty> {
+        using namespace rstd::literals;
+        using limediameta::PacketKind;
+        const auto is_exif = chunk.tag == fourcc('E', 'X', 'I', 'F');
+        const auto kind    = is_exif ? PacketKind::Exif : PacketKind::Xmp;
+        if ((! is_exif && chunk.tag != fourcc('X', 'M', 'P', ' ')) || ! metadata.wants(kind))
+            return skip(chunk.size + chunk.padding);
+
+        // Writers use both plain TIFF and the JPEG Exif preamble.
+        array<u8, 6> prefix {};
+        usize        saved {};
+        if (is_exif && chunk.size >= prefix.len()) {
+            auto got = read(prefix.as_mut_slice());
+            if (got.is_err()) return got;
+            if (prefix.as_slice() == "Exif\0\0"_bytes)
+                chunk.size -= prefix.len();
+            else
+                saved = prefix.len();
+        }
+        auto allocated = metadata.allocate(chunk.size);
+        if (allocated.is_err())
+            return Err(allocated.unwrap_err() == limediameta::Error::LimitExceeded
+                           ? Error::LimitExceeded()
+                           : Error::Allocation());
+        auto packet = allocated.unwrap();
+        if (saved != usize())
+            rstd::slice_::copy_from_slice(packet.deref_mut().subslice(usize(), saved),
+                                          prefix.as_slice());
+        auto got = read(packet.deref_mut().subslice(saved, chunk.size - saved));
+        if (got.is_err()) return got;
+        auto padded = skip(chunk.padding);
+        if (padded.is_err()) return padded;
+        if (metadata.store(kind, rstd::move(packet)).is_err()) return Err(Error::LimitExceeded());
         return Ok(empty {});
     }
 
@@ -129,7 +168,9 @@ struct RiffReader {
     }
 };
 
-auto open_riff(ReadBox input, slice<u8> prefix, usize max_input_bytes) -> WebpResult<RiffReader> {
+auto open_riff(ReadBox input, slice<u8> prefix, const DecodeLimits& limits)
+    -> WebpResult<RiffReader> {
+    const auto max_input_bytes = limits.max_input_bytes;
     if (prefix.len() > riff_header_size) return Err(Error::InvalidData());
     if (max_input_bytes < riff_header_size) return Err(Error::LimitExceeded());
     array<u8, 12> riff {};
@@ -142,7 +183,7 @@ auto open_riff(ReadBox input, slice<u8> prefix, usize max_input_bytes) -> WebpRe
     if (size < 12 || size > 0xfffffff6u || size % 2 != 0) return Err(Error::InvalidData());
     if (u64(size) + u64(8) > u64(max_input_bytes.to_primitive()))
         return Err(Error::LimitExceeded());
-    return Ok(RiffReader { rstd::move(input), usize(size - 4) });
+    return Ok(RiffReader { rstd::move(input), usize(size - 4), limits.metadata });
 }
 
 auto read_extended_header(RiffReader& reader, Chunk chunk) -> WebpResult<ExtendedHeader> {
@@ -339,7 +380,7 @@ auto locate_image(RiffReader&           reader,
         case ChunkKind::AnimationFrame: return Err(Error::UnsupportedAnimation());
         case ChunkKind::Extended: return Err(Error::InvalidData());
         case ChunkKind::Other: {
-            auto skipped = reader.skip(chunk.size + chunk.padding);
+            auto skipped = reader.read_extra(chunk);
             if (skipped.is_err()) return Err(skipped.unwrap_err());
             break;
         }
@@ -356,7 +397,7 @@ auto finish_riff(RiffReader& reader) -> WebpResult<empty> {
         if (chunk.kind == ChunkKind::AnimationInfo || chunk.kind == ChunkKind::AnimationFrame)
             return Err(Error::UnsupportedAnimation());
         if (chunk.kind != ChunkKind::Other) return Err(Error::InvalidData());
-        auto skipped = reader.skip(chunk.size + chunk.padding);
+        auto skipped = reader.read_extra(chunk);
         if (skipped.is_err()) return skipped;
     }
     return Ok(empty {});
@@ -395,7 +436,7 @@ auto read_animation_info(RiffReader& reader) -> WebpResult<AnimationInfo> {
         if (next.is_err()) return Err(next.unwrap_err());
         const auto chunk = next.unwrap();
         if (chunk.kind == ChunkKind::Other) {
-            auto skipped = reader.skip(chunk.size + chunk.padding);
+            auto skipped = reader.read_extra(chunk);
             if (skipped.is_err()) return Err(skipped.unwrap_err());
             continue;
         }
@@ -586,7 +627,7 @@ struct AnimationDecoderState {
                 return Ok(Option<AnimationFrame>(Some(frame.unwrap())));
             }
             if (chunk.kind != ChunkKind::Other) return Err(Error::InvalidData());
-            auto skipped = reader.skip(chunk.size + chunk.padding);
+            auto skipped = reader.read_extra(chunk);
             if (skipped.is_err()) return Err(skipped.unwrap_err());
         }
         if (previous.is_none()) return Err(Error::InvalidData());
@@ -625,7 +666,7 @@ auto AnimationDecoder::open_with_prefix(ReadBox      input,
                                         DecodeLimits limits,
                                         usize        max_working_bytes,
                                         Allocator    working) -> WebpResult<AnimationDecoder> {
-    auto opened = open_riff(rstd::move(input), prefix, limits.max_input_bytes);
+    auto opened = open_riff(rstd::move(input), prefix, limits);
     if (opened.is_err()) return Err(opened.unwrap_err());
     auto reader = opened.unwrap();
     auto first  = reader.next_chunk();
@@ -707,7 +748,7 @@ auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>, rstd::alloc::SharedAlloc
                                      usize                        max_working_bytes,
                                      rstd::alloc::SharedAllocator working)
     -> WebpResult<StreamDecoder> {
-    auto opened = open_riff(rstd::move(input), prefix, limits.max_input_bytes);
+    auto opened = open_riff(rstd::move(input), prefix, limits);
     if (opened.is_err()) return Err(opened.unwrap_err());
     auto reader = opened.unwrap();
     auto first  = reader.next_chunk();

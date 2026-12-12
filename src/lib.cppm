@@ -3,6 +3,7 @@ module;
 export module liwebp;
 export import rstd;
 export import licolor;
+export import limediameta;
 
 using namespace rstd::prelude;
 
@@ -44,8 +45,9 @@ struct Image {
 };
 
 struct DecodeLimits {
-    usize max_input_bytes { 256 * 1024 * 1024 };
-    usize max_output_bytes { 256 * 1024 * 1024 };
+    usize                 max_input_bytes { 256 * 1024 * 1024 };
+    usize                 max_output_bytes { 256 * 1024 * 1024 };
+    limediameta::Metadata metadata {};
 };
 
 enum class Disposal
