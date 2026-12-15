@@ -1,3 +1,12 @@
+<release version="0.1.2" date="2026-12-15">
+  <description>
+    <ul>
+      <li>Decode VP8, VP8L, and alpha data one RGBA8 row at a time with StreamDecoder::read_row.</li>
+      <li>Count caller-provided buffers against the working memory limit with StreamDecoder::reserve_working_bytes.</li>
+      <li>Use StreamDecoder::finish to drain unread rows and validate trailing RIFF chunks, including metadata.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.1" date="2026-12-13">
   <description>
     <ul>
