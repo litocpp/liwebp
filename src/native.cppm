@@ -43,9 +43,15 @@ public:
     WorkingBudget(const WorkingBudget&)                    = delete;
     auto operator=(const WorkingBudget&) -> WorkingBudget& = delete;
 
-    auto reserve(usize bytes) noexcept -> WebpResult<WorkingReservation> {
+    auto charge(usize bytes) noexcept -> WebpResult<empty> {
         if (bytes > remaining_) return Err(Error::LimitExceeded());
         remaining_ -= bytes;
+        return Ok(empty {});
+    }
+
+    auto reserve(usize bytes) noexcept -> WebpResult<WorkingReservation> {
+        auto charged = charge(bytes);
+        if (charged.is_err()) return Err(charged.unwrap_err());
         return Ok(WorkingReservation(*this, bytes));
     }
 };
@@ -79,10 +85,34 @@ struct Vp8Frame {
     usize  first_partition_size;
 };
 
-auto decode_vp8(slice<u8>             payload,
-                Vp8Frame              frame,
-                licolor::PixelViewMut output,
-                WorkingBudget&        budget) -> WebpResult<empty>;
-auto decode_vp8l(slice<u8> image_stream, Header header, WorkingBudget& budget)
-    -> WebpResult<WorkingBuffer<u32>>;
+class Vp8Rows {
+    struct State;
+    using Storage = Box<State, rstd::alloc::SharedAllocator>;
+    Storage state_;
+    explicit Vp8Rows(Storage state) noexcept;
+
+public:
+    Vp8Rows(Vp8Rows&&) noexcept;
+    auto operator=(Vp8Rows&&) noexcept -> Vp8Rows&;
+    ~Vp8Rows();
+    static auto open(slice<u8> payload, Vp8Frame frame, WorkingBudget& budget)
+        -> WebpResult<Vp8Rows>;
+    auto read_row(mut_ref<u8[]> rgba) -> WebpResult<empty>;
+};
+
+class Vp8lRows {
+    struct State;
+    using Storage = Box<State, rstd::alloc::SharedAllocator>;
+    Storage state_;
+    explicit Vp8lRows(Storage state) noexcept;
+
+public:
+    Vp8lRows(Vp8lRows&&) noexcept;
+    auto operator=(Vp8lRows&&) noexcept -> Vp8lRows&;
+    ~Vp8lRows();
+    static auto open(slice<u8> payload, Header header, WorkingBudget& budget)
+        -> WebpResult<Vp8lRows>;
+    auto read_row() -> WebpResult<slice<u32>>;
+};
+
 } // namespace liwebp

@@ -428,28 +428,71 @@ void reconstruct_luma(Plane plane, int x, int y, const Macroblock& block) noexce
     }
 }
 
-void filter_planes(Plane         luma,
-                   Plane         blue,
-                   Plane         red,
-                   int           cols,
-                   int           rows,
-                   slice<Filter> filters,
-                   bool          simple) noexcept {
-    for (int y = 0; y < rows; ++y) {
-        for (int x = 0; x < cols; ++x) {
-            const auto& strength = filters[usize(y * cols + x)];
-            if (! strength.limit) continue;
-            filter_vertical<16>(luma, x * 16, y * 16, strength, simple);
+// The loop filter reads four rows above the block edge. Retain eight luma
+// rows so that all four chroma rows are available for 4:2:0 interpolation.
+template<int Block>
+struct PlaneBuffer {
+    static constexpr int border = Block / 2;
+    static constexpr int saved  = border + Block;
+    WorkingBuffer<Byte>  storage;
+    int                  stride {};
+
+    auto allocate(int columns, WorkingBudget& budget) -> WebpResult<empty> {
+        stride      = columns * Block;
+        auto memory = make_working_buffer<Byte>(budget, usize(stride) * usize(saved + 1));
+        if (memory.is_err()) return Err(memory.unwrap_err());
+        storage = memory.unwrap();
+        return Ok(empty {});
+    }
+
+    auto plane() -> Plane { return { storage.values.deref_mut(), stride }; }
+
+    auto begin_row(int index) -> Plane {
+        auto view = plane();
+        if (index == 0) return view;
+        const int  end   = index == 1 ? Block : saved;
+        const auto count = usize((border - 1) * stride);
+        rstd::slice_::copy_from_slice(
+            view.pixels.subslice(usize(), count),
+            view.pixels.as_ref().subslice(usize((end - border) * stride), count));
+        // Prediction needs the unfiltered top. Keep the filtered row for the edge pass.
+        rstd::slice_::copy_from_slice(view.row(border - 1), view.row(saved).as_ref());
+        rstd::slice_::copy_from_slice(view.row(saved), view.row(end - 1).as_ref());
+        return view;
+    }
+
+    void end_row(int index, bool last) {
+        auto view = plane();
+        if (index != 0)
+            rstd::slice_::copy_from_slice(view.row(border - 1), view.row(saved).as_ref());
+        if (! last) {
+            const int end = index == 0 ? Block : saved;
+            rstd::slice_::copy_from_slice(view.row(saved), view.row(end - 1).as_ref());
+        }
+    }
+};
+
+void filter_row(Plane         luma,
+                Plane         blue,
+                Plane         red,
+                int           y,
+                slice<Filter> filters,
+                bool          simple) noexcept {
+    int x = 0;
+    for (const auto& strength : filters) {
+        if (strength.limit) {
+            filter_vertical<16>(luma, x, y, strength, simple);
             if (! simple) {
-                filter_vertical<8>(blue, x * 8, y * 8, strength, false);
-                filter_vertical<8>(red, x * 8, y * 8, strength, false);
+                filter_vertical<8>(blue, x / 2, y / 2, strength, false);
+                filter_vertical<8>(red, x / 2, y / 2, strength, false);
             }
-            filter_horizontal<16>(luma, x * 16, y * 16, strength, simple);
+            filter_horizontal<16>(luma, x, y, strength, simple);
             if (! simple) {
-                filter_horizontal<8>(blue, x * 8, y * 8, strength, false);
-                filter_horizontal<8>(red, x * 8, y * 8, strength, false);
+                filter_horizontal<8>(blue, x / 2, y / 2, strength, false);
+                filter_horizontal<8>(red, x / 2, y / 2, strength, false);
             }
         }
+        x += 16;
     }
 }
 
@@ -472,52 +515,64 @@ auto partition_readers(slice<u8> payload, unsigned count, mut_ref<BoolDecoder[]>
 }
 } // namespace
 
-auto decode_vp8(slice<u8>             payload,
-                Vp8Frame              header,
-                licolor::PixelViewMut output,
-                WorkingBudget&        budget) -> WebpResult<empty> {
-    if (header.first_partition_size > payload.len()) return Err(Error::UnexpectedEof());
-    auto       bits = BoolDecoder(payload.subslice(usize(), header.first_partition_size));
-    FrameState frame {};
-    bits.read(2); // Color space and clamping flags.
-    const auto segments = parse_segments(bits, frame);
-    parse_filter(bits, frame, segments);
-    const auto partition_count = 1u << bits.read(2);
-    parse_quantizers(bits, frame, segments);
-    bits.bit(); // Entropy state updates apply only to later frames.
-    parse_probabilities(bits, frame);
-    if (bits.exhausted()) return Err(Error::UnexpectedEof());
+struct Vp8Rows::State {
+    WorkingReservation       memory;
+    FrameState               frame {};
+    BoolDecoder              bits;
+    array<BoolDecoder, 8>    tokens;
+    unsigned                 partition_count {};
+    int                      width {}, height {}, cols {};
+    int                      block_row {}, first_y {}, ready_y {}, next_y {};
+    WorkingBuffer<Neighbors> context;
+    WorkingBuffer<Filter>    filters;
+    PlaneBuffer<16>          luma;
+    PlaneBuffer<8>           blue, red;
 
-    array<BoolDecoder, 8> tokens;
-    const auto            coefficient_data =
-        payload.subslice(header.first_partition_size, payload.len() - header.first_partition_size);
-    auto partitions = partition_readers(coefficient_data, partition_count, tokens.as_mut_slice());
-    if (partitions.is_err()) return partitions;
+    explicit State(WorkingReservation reservation) noexcept: memory(rstd::move(reservation)) {}
 
-    const auto width       = static_cast<int>(header.image.width.to_primitive());
-    const auto height      = static_cast<int>(header.image.height.to_primitive());
-    const int  cols        = (width + 15) / 16;
-    const int  rows        = (height + 15) / 16;
-    const auto block_count = usize(cols) * usize(rows);
-    const auto luma_size   = block_count * usize(256);
-    const auto chroma_size = block_count * usize(64);
-    auto       storage     = make_working_buffer<Byte>(budget, luma_size + usize(2) * chroma_size);
-    if (storage.is_err()) return Err(storage.unwrap_err());
-    auto        yuv    = storage.unwrap();
-    auto        planes = yuv.values.deref_mut();
-    const Plane y { planes.subslice(usize(), luma_size), cols * 16 };
-    const Plane u { planes.subslice(luma_size, chroma_size), cols * 8 };
-    const Plane v { planes.subslice(luma_size + chroma_size, chroma_size), cols * 8 };
+    auto prepare(slice<u8> payload, Vp8Frame header, WorkingBudget& budget) -> WebpResult<empty> {
+        if (header.first_partition_size > payload.len()) return Err(Error::UnexpectedEof());
+        bits = BoolDecoder(payload.subslice(usize(), header.first_partition_size));
+        bits.read(2); // Color space and clamping flags.
+        const auto segments = parse_segments(bits, frame);
+        parse_filter(bits, frame, segments);
+        partition_count = 1u << bits.read(2);
+        parse_quantizers(bits, frame, segments);
+        bits.bit(); // Entropy state updates apply only to later frames.
+        parse_probabilities(bits, frame);
+        if (bits.exhausted()) return Err(Error::UnexpectedEof());
 
-    auto row_context = make_working_buffer<Neighbors>(budget, usize(cols));
-    if (row_context.is_err()) return Err(row_context.unwrap_err());
-    auto context   = row_context.unwrap();
-    auto strengths = make_working_buffer<Filter>(budget, frame.has_filter ? block_count : usize());
-    if (strengths.is_err()) return Err(strengths.unwrap_err());
-    auto filters = strengths.unwrap();
-    for (int row = 0; row < rows; ++row) {
-        Neighbors left;
-        auto&     coefficients = tokens[usize(unsigned(row) % partition_count)];
+        const auto coefficient_data = payload.subslice(header.first_partition_size,
+                                                       payload.len() - header.first_partition_size);
+        auto       partitions =
+            partition_readers(coefficient_data, partition_count, tokens.as_mut_slice());
+        if (partitions.is_err()) return partitions;
+
+        width          = static_cast<int>(header.image.width.to_primitive());
+        height         = static_cast<int>(header.image.height.to_primitive());
+        cols           = (width + 15) / 16;
+        auto neighbors = make_working_buffer<Neighbors>(budget, usize(cols));
+        if (neighbors.is_err()) return Err(neighbors.unwrap_err());
+        context = neighbors.unwrap();
+        if (frame.has_filter) {
+            auto strengths = make_working_buffer<Filter>(budget, usize(cols));
+            if (strengths.is_err()) return Err(strengths.unwrap_err());
+            filters = strengths.unwrap();
+        }
+        auto y = luma.allocate(cols, budget);
+        if (y.is_err()) return y;
+        auto u = blue.allocate(cols, budget);
+        if (u.is_err()) return u;
+        return red.allocate(cols, budget);
+    }
+
+    auto next_macroblock_row() -> WebpResult<empty> {
+        const auto y      = luma.begin_row(block_row);
+        const auto u      = blue.begin_row(block_row);
+        const auto v      = red.begin_row(block_row);
+        const int  origin = block_row == 0 ? 0 : PlaneBuffer<16>::border;
+        Neighbors  left;
+        auto&      coefficients = tokens[usize(unsigned(block_row) % partition_count)];
         for (int col = 0; col < cols; ++col) {
             auto&      top = context.values[usize(col)];
             Macroblock block;
@@ -525,28 +580,84 @@ auto decode_vp8(slice<u8>             payload,
             if (bits.exhausted()) return Err(Error::UnexpectedEof());
             const bool nonzero = read_residuals(coefficients, frame, top, left, block);
             if (coefficients.exhausted()) return Err(Error::UnexpectedEof());
-            reconstruct_luma(y, col * 16, row * 16, block);
+            reconstruct_luma(y, col * 16, origin, block);
             reconstruct_plane<8>(u,
                                  col * 8,
-                                 row * 8,
+                                 origin / 2,
                                  block.uv_mode,
                                  block.coefficients.as_slice().subslice(usize(16), usize(4)));
             reconstruct_plane<8>(v,
                                  col * 8,
-                                 row * 8,
+                                 origin / 2,
                                  block.uv_mode,
                                  block.coefficients.as_slice().subslice(usize(20), usize(4)));
             if (frame.has_filter) {
                 auto strength =
                     frame.filters[usize(block.segment)][usize(block.small_luma ? 1 : 0)];
                 strength.inner |= nonzero;
-                filters.values[usize(row * cols + col)] = strength;
+                filters.values[usize(col)] = strength;
             }
         }
+        const int  end  = (block_row + 1) * 16;
+        const bool last = end >= height;
+        luma.end_row(block_row, last);
+        blue.end_row(block_row, last);
+        red.end_row(block_row, last);
+        if (frame.has_filter)
+            filter_row(y, u, v, origin, filters.values.as_slice(), frame.simple_filter);
+
+        first_y = block_row * 16 - origin;
+        // The next edge can change the last three chroma rows. The first
+        // retained row is read-only, so its even luma row is already final.
+        ready_y = last ? height : end - PlaneBuffer<16>::border + 1;
+        ++block_row;
+        return Ok(empty {});
     }
-    if (frame.has_filter)
-        filter_planes(y, u, v, cols, rows, filters.values.as_slice(), frame.simple_filter);
-    output_rgb(y, u, v, output);
-    return Ok(empty {});
+
+    auto read_row(mut_ref<u8[]> rgba) -> WebpResult<empty> {
+        if (next_y >= height) return Err(Error::InvalidState());
+        if (! rgba.is_empty() && rgba.len() != usize(width) * usize(4))
+            return Err(Error::InvalidData());
+        if (next_y == ready_y) {
+            auto ready = next_macroblock_row();
+            if (ready.is_err()) return ready;
+        }
+        if (! rgba.is_empty()) {
+            const auto chroma = [&](int row) {
+                const int index = row - first_y / 2;
+                return ChromaRow { blue.plane().row(index).as_ref(),
+                                   red.plane().row(index).as_ref() };
+            };
+            const auto samples = luma.plane().row(next_y - first_y).as_ref();
+            const int  near    = next_y / 2;
+            const int  far     = clamp(near + ((next_y & 1) ? 1 : -1), 0, (height - 1) / 2);
+            upsample_row(
+                { samples.subslice(usize(), usize(width)), rgba }, chroma(near), chroma(far));
+        }
+        ++next_y;
+        return Ok(empty {});
+    }
+};
+
+Vp8Rows::Vp8Rows(Storage state) noexcept: state_(rstd::move(state)) {
+}
+Vp8Rows::Vp8Rows(Vp8Rows&&) noexcept                    = default;
+auto Vp8Rows::operator=(Vp8Rows&&) noexcept -> Vp8Rows& = default;
+Vp8Rows::~Vp8Rows()                                     = default;
+
+auto Vp8Rows::open(slice<u8> payload, Vp8Frame header, WorkingBudget& budget)
+    -> WebpResult<Vp8Rows> {
+    auto reserved = budget.reserve(usize(sizeof(State)));
+    if (reserved.is_err()) return Err(reserved.unwrap_err());
+    auto state = Storage::try_make_in(budget.allocator(), reserved.unwrap());
+    if (state.is_err()) return Err(Error::Allocation());
+    auto rows  = state.unwrap();
+    auto ready = rows->prepare(payload, header, budget);
+    if (ready.is_err()) return Err(ready.unwrap_err());
+    return Ok(Vp8Rows(rstd::move(rows)));
+}
+
+auto Vp8Rows::read_row(mut_ref<u8[]> rgba) -> WebpResult<empty> {
+    return state_->read_row(rgba);
 }
 } // namespace liwebp

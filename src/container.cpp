@@ -1,3 +1,5 @@
+module;
+#include <rstd/macro.hpp>
 module liwebp;
 import :native;
 
@@ -235,125 +237,74 @@ auto read_image_header(RiffReader& reader, Chunk chunk) -> WebpResult<EncodedIma
         EncodedImage { image, size, chunk.padding, Some(Vp8Frame { image, first_partition }) });
 }
 
-auto decode_alpha(RiffReader&           reader,
-                  Chunk                 chunk,
-                  Header                header,
-                  licolor::PixelViewMut output,
-                  WorkingBudget&        budget) -> WebpResult<empty> {
-    if (chunk.size <= usize(1)) return Err(Error::InvalidData());
-    auto encoded = reader.payload(chunk.size, chunk.padding, budget);
-    if (encoded.is_err()) return Err(encoded.unwrap_err());
-    auto       storage = encoded.unwrap();
-    const auto bytes   = storage.values.as_slice();
-    const auto flags   = bytes[usize()].to_primitive();
-    const auto method  = flags & 3u;
-    const auto filter  = (flags >> 2) & 3u;
-    if (method > 1 || (flags >> 4) > 1) return Err(Error::InvalidData());
-    const auto payload = bytes.subslice(usize(1), bytes.len() - usize(1));
-    const auto width   = usize(header.width.to_primitive());
-    const auto height  = usize(header.height.to_primitive());
-    if (method == 0 && payload.len() < width * height) return Err(Error::InvalidData());
-    if (method == 0 && filter == 0) {
-        for (usize y {}; y < height; ++y) {
-            auto       row   = output.bytes.subslice(y * output.stride, width * usize(4));
-            const auto alpha = payload.subslice(y * width, width);
-            for (usize x {}; x < width; ++x) row[x * usize(4) + usize(3)] = alpha[x];
+struct AlphaRows {
+    WorkingBuffer<u8> payload;
+    Option<Vp8lRows>  compressed;
+    WorkingBuffer<u8> previous;
+    unsigned          filter {};
+    usize             offset { 1 };
+
+    static auto open(RiffReader& reader, Chunk chunk, Header header, WorkingBudget& budget)
+        -> WebpResult<AlphaRows> {
+        if (chunk.size <= usize(1)) return Err(Error::InvalidData());
+        AlphaRows alpha;
+        alpha.payload     = rstd_try(reader.payload(chunk.size, chunk.padding, budget));
+        const auto bytes  = alpha.payload.values.as_slice();
+        const auto flags  = bytes[usize()].to_primitive();
+        const auto method = flags & 3u;
+        alpha.filter      = (flags >> 2) & 3u;
+        if (method > 1 || (flags >> 4) > 1) return Err(Error::InvalidData());
+        const auto width = usize(header.width.to_primitive());
+        const auto size  = bytes.len() - usize(1);
+        if (method == 0) {
+            if (size < width * usize(header.height.to_primitive()))
+                return Err(Error::InvalidData());
+        } else {
+            alpha.compressed =
+                Some(rstd_try(Vp8lRows::open(bytes.subslice(usize(1), size), header, budget)));
         }
-        return Ok(empty {});
-    }
-    WorkingBuffer<u32> argb;
-    if (method == 1) {
-        auto decoded = decode_vp8l(payload, header, budget);
-        if (decoded.is_err()) return Err(decoded.unwrap_err());
-        argb = decoded.unwrap();
+        if (alpha.filter != 0) alpha.previous = rstd_try(make_working_buffer<u8>(budget, width));
+        return Ok(rstd::move(alpha));
     }
 
-    const auto stride = output.stride;
-    auto       pixels = output.bytes;
-    for (usize y {}; y < height; ++y) {
+    auto write_row(mut_ref<u8[]> rgba) -> WebpResult<empty> {
+        const auto width = rgba.len() / usize(4);
+        const auto bytes = payload.values.as_slice();
+        slice<u32> argb {};
+        if (compressed) argb = rstd_try(compressed->read_row());
+        if (rgba.is_empty()) return Ok(empty {});
+        unsigned   left = 0, corner = 0;
+        const bool first = offset == usize(1);
         for (usize x {}; x < width; ++x) {
-            const auto source = y * width + x;
-            const auto i      = y * stride + x * usize(4) + usize(3);
-            auto       value  = method == 0 ? unsigned(payload[source].to_primitive())
-                                            : (argb.values[source].to_primitive() >> 8) & 255u;
-            const auto left =
-                x == usize() ? 0u : unsigned(pixels[i - usize(4)].get().to_primitive());
-            const auto top = y == usize() ? 0u : unsigned(pixels[i - stride].get().to_primitive());
-            switch (filter) {
-            case 1: value += x == usize() ? top : left; break;
-            case 2: value += y == usize() ? left : top; break;
-            case 3:
-                if (x == usize() || y == usize()) {
-                    value += left + top;
-                } else {
-                    const auto corner   = int(pixels[i - stride - usize(4)].get().to_primitive());
-                    const auto gradient = int(left + top) - corner;
+            auto value = compressed ? (argb[x].to_primitive() >> 8) & 255u
+                                    : unsigned(bytes[offset + x].to_primitive());
+            if (filter != 0) {
+                const unsigned top = previous.values[x].get().to_primitive();
+                if (x == usize())
+                    value += top;
+                else if (first || filter == 1)
+                    value += left;
+                else if (filter == 2)
+                    value += top;
+                else {
+                    const int gradient = int(left + top) - int(corner);
                     value += unsigned(rstd::min(255, rstd::cmp::max(0, gradient)));
                 }
-                break;
+                corner             = top;
+                left               = value & 255u;
+                previous.values[x] = u8(static_cast<rstd::uint8_t>(left));
             }
-            pixels[i] = u8(static_cast<rstd::uint8_t>(value & 255u));
+            rgba[x * usize(4) + usize(3)] = u8(static_cast<rstd::uint8_t>(value));
         }
+        offset += width;
+        return Ok(empty {});
     }
-    return Ok(empty {});
-}
-
-auto decode_image(RiffReader&           reader,
-                  EncodedImage          image,
-                  licolor::PixelViewMut output,
-                  bool                  has_alpha,
-                  WorkingBudget&        budget) -> WebpResult<empty> {
-    auto encoded = reader.payload(image.size, image.padding, budget);
-    if (encoded.is_err()) return Err(encoded.unwrap_err());
-    auto       storage = encoded.unwrap();
-    const auto bytes   = storage.values.as_slice();
-    auto       pixels  = output.bytes;
-    if (image.vp8.is_some()) {
-        if (! has_alpha) {
-            const auto width  = usize(image.header.width.to_primitive());
-            const auto height = usize(image.header.height.to_primitive());
-            for (usize row {}; row < height; ++row) {
-                const auto start = row * output.stride + usize(3);
-                for (usize x {}; x < width; ++x) pixels[start + x * usize(4)] = u8(255);
-            }
-        }
-        return decode_vp8(bytes, image.vp8.unwrap(), output, budget);
-    }
-    auto decoded = decode_vp8l(bytes, image.header, budget);
-    if (decoded.is_err()) return Err(decoded.unwrap_err());
-    auto       argb   = decoded.unwrap();
-    const auto width  = usize(image.header.width.to_primitive());
-    const auto height = usize(image.header.height.to_primitive());
-    for (usize y {}; y < height; ++y) {
-        for (usize x {}; x < width; ++x) {
-            const auto value         = argb.values[y * width + x].to_primitive();
-            const auto pixel         = y * output.stride + x * usize(4);
-            pixels[pixel]            = u8(static_cast<rstd::uint8_t>(value >> 16));
-            pixels[pixel + usize(1)] = u8(static_cast<rstd::uint8_t>(value >> 8));
-            pixels[pixel + usize(2)] = u8(static_cast<rstd::uint8_t>(value));
-            pixels[pixel + usize(3)] = u8(static_cast<rstd::uint8_t>(value >> 24));
-        }
-    }
-    return Ok(empty {});
-}
-} // namespace
-
-struct StreamDecoderState {
-    RiffReader                   reader;
-    Header                       header;
-    Option<EncodedImage>         image;
-    usize                        max_output_bytes;
-    usize                        max_working_bytes;
-    rstd::alloc::SharedAllocator working;
 };
 
-namespace
-{
-auto locate_image(RiffReader&           reader,
-                  Header                expected,
-                  licolor::PixelViewMut output,
-                  WorkingBudget&        budget,
-                  bool&                 has_alpha) -> WebpResult<EncodedImage> {
+auto locate_image(RiffReader&        reader,
+                  Header             expected,
+                  WorkingBudget&     budget,
+                  Option<AlphaRows>& alpha) -> WebpResult<EncodedImage> {
     while (reader.remaining != usize()) {
         auto next = reader.next_chunk();
         if (next.is_err()) return Err(next.unwrap_err());
@@ -361,7 +312,7 @@ auto locate_image(RiffReader&           reader,
         switch (chunk.kind) {
         case ChunkKind::Vp8:
         case ChunkKind::Vp8l: {
-            if (has_alpha && chunk.kind == ChunkKind::Vp8l) return Err(Error::InvalidData());
+            if (alpha && chunk.kind == ChunkKind::Vp8l) return Err(Error::InvalidData());
             auto image = read_image_header(reader, chunk);
             if (image.is_err()) return image;
             const auto& header = image->header;
@@ -370,10 +321,8 @@ auto locate_image(RiffReader&           reader,
             return image;
         }
         case ChunkKind::Alpha: {
-            if (has_alpha) return Err(Error::InvalidData());
-            auto decoded = decode_alpha(reader, chunk, expected, output, budget);
-            if (decoded.is_err()) return Err(decoded.unwrap_err());
-            has_alpha = true;
+            if (alpha) return Err(Error::InvalidData());
+            alpha = Some(rstd_try(AlphaRows::open(reader, chunk, expected, budget)));
             break;
         }
         case ChunkKind::AnimationInfo:
@@ -388,6 +337,55 @@ auto locate_image(RiffReader&           reader,
     }
     return Err(Error::InvalidData());
 }
+
+struct ImageRows {
+    WorkingBuffer<u8> payload;
+    Option<AlphaRows> alpha;
+    Option<Vp8Rows>   lossy;
+    Option<Vp8lRows>  lossless;
+    bool              has_alpha {};
+
+    static auto
+    open(RiffReader& reader, Header header, Option<EncodedImage> initial, WorkingBudget& budget)
+        -> WebpResult<ImageRows> {
+        ImageRows rows;
+        auto      image =
+            initial ? initial.unwrap() : rstd_try(locate_image(reader, header, budget, rows.alpha));
+        rows.has_alpha   = rows.alpha.is_some() || image.alpha;
+        rows.payload     = rstd_try(reader.payload(image.size, image.padding, budget));
+        const auto bytes = rows.payload.values.as_slice();
+        if (image.vp8)
+            rows.lossy = Some(rstd_try(Vp8Rows::open(bytes, image.vp8.unwrap(), budget)));
+        else
+            rows.lossless = Some(rstd_try(Vp8lRows::open(bytes, header, budget)));
+        return Ok(rstd::move(rows));
+    }
+
+    auto read_row(mut_ref<u8[]> rgba) -> WebpResult<empty> {
+        if (lossy) {
+            rstd_try(lossy->read_row(rgba));
+            if (alpha) return alpha->write_row(rgba);
+            for (usize i(3); i < rgba.len(); i += usize(4)) rgba[i] = u8(255);
+        } else {
+            const auto argb = rstd_try(lossless->read_row());
+            if (rgba.is_empty()) return Ok(empty {});
+            for (usize x {}; x < argb.len(); ++x) {
+                const auto value   = argb[x].to_primitive();
+                const auto i       = x * usize(4);
+                rgba[i]            = u8(static_cast<rstd::uint8_t>(value >> 16));
+                rgba[i + usize(1)] = u8(static_cast<rstd::uint8_t>(value >> 8));
+                rgba[i + usize(2)] = u8(static_cast<rstd::uint8_t>(value));
+                rgba[i + usize(3)] = u8(static_cast<rstd::uint8_t>(value >> 24));
+            }
+        }
+        return Ok(empty {});
+    }
+
+    auto read_all(licolor::PixelViewMut output) -> WebpResult<empty> {
+        for (u32 y {}; y < output.height; ++y) rstd_try(read_row(output.row(y).unwrap()));
+        return Ok(empty {});
+    }
+};
 
 auto finish_riff(RiffReader& reader) -> WebpResult<empty> {
     while (reader.remaining != usize()) {
@@ -475,23 +473,20 @@ auto read_frame_info(RiffReader& reader, Chunk chunk, Header canvas) -> WebpResu
 
 auto decode_frame_pixels(RiffReader& reader, licolor::PixelViewMut output, WorkingBudget& budget)
     -> WebpResult<bool> {
-    bool alpha = false;
-    auto image = locate_image(reader, { output.width, output.height }, output, budget, alpha);
-    if (image.is_err()) {
-        auto error = image.unwrap_err();
+    auto rows = ImageRows::open(reader, { output.width, output.height }, None(), budget);
+    if (rows.is_err()) {
+        auto error = rows.unwrap_err();
         if (error.is_UnsupportedAnimation()) return Err(Error::InvalidData());
         return Err(rstd::move(error));
     }
-    const auto encoded = image.unwrap();
-    auto       decoded = decode_image(reader, encoded, output, alpha, budget);
-    if (decoded.is_err()) return Err(decoded.unwrap_err());
+    rstd_try(rows->read_all(output));
     auto finished = finish_riff(reader);
     if (finished.is_err()) {
         auto error = finished.unwrap_err();
         if (error.is_UnsupportedAnimation()) return Err(Error::InvalidData());
         return Err(rstd::move(error));
     }
-    return Ok(alpha || encoded.alpha);
+    return Ok(rows->has_alpha);
 }
 
 auto decode_frame_payload(RiffReader&           riff,
@@ -722,6 +717,45 @@ auto AnimationDecoder::next_frame(Allocator output) -> WebpResult<Option<Animati
     return result;
 }
 
+struct StreamDecoderState {
+    RiffReader           reader;
+    Header               header;
+    Option<EncodedImage> image;
+    usize                max_output_bytes;
+    WorkingBudget        budget;
+    Option<ImageRows>    rows;
+    u32                  next {};
+    bool                 complete {};
+    bool                 failed {};
+
+    StreamDecoderState(RiffReader           reader,
+                       Header               header,
+                       Option<EncodedImage> image,
+                       usize                output_bytes,
+                       usize                working_bytes,
+                       Allocator            working)
+        : reader(rstd::move(reader)),
+          header(header),
+          image(rstd::move(image)),
+          max_output_bytes(output_bytes),
+          budget(working_bytes, rstd::move(working)) {}
+
+    auto read_row(mut_ref<u8[]> output) -> WebpResult<empty> {
+        if (! rows) rows = Some(rstd_try(ImageRows::open(reader, header, image.take(), budget)));
+        rstd_try(rows->read_row(output));
+        ++next;
+        return Ok(empty {});
+    }
+
+    auto finish() -> WebpResult<empty> {
+        while (next < header.height) rstd_try(read_row({}));
+        rows = None();
+        rstd_try(finish_riff(reader));
+        complete = true;
+        return Ok(empty {});
+    }
+};
+
 StreamDecoder::StreamDecoder(Storage state) noexcept: state_(Some(rstd::move(state))) {
 }
 
@@ -769,16 +803,16 @@ auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>, rstd::alloc::SharedAlloc
         image  = Some(parsed.unwrap());
     }
 
-    auto size = check_raster_size(header, limits.max_output_bytes);
-    if (size.is_err()) return Err(size.unwrap_err());
+    // The still image dimensions must match a VP8 or VP8L bitstream.
+    if (header.width > u32(16384) || header.height > u32(16384)) return Err(Error::InvalidData());
     auto control = working.clone();
     auto state   = Storage::try_make_in(rstd::move(control),
-                                        StreamDecoderState { rstd::move(reader),
-                                                             header,
-                                                             rstd::move(image),
-                                                             limits.max_output_bytes,
-                                                             max_working_bytes,
-                                                             rstd::move(working) });
+                                        rstd::move(reader),
+                                        header,
+                                        rstd::move(image),
+                                        limits.max_output_bytes,
+                                        max_working_bytes,
+                                        rstd::move(working));
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(StreamDecoder(state.unwrap()));
 }
@@ -788,25 +822,43 @@ auto StreamDecoder::info() const& noexcept -> const Header& {
     return state_.is_some() ? (*state_)->header : empty_header;
 }
 
+auto StreamDecoder::reserve_working_bytes(usize bytes) -> WebpResult<empty> {
+    if (! state_ || (*state_)->rows || (*state_)->complete || (*state_)->failed)
+        return Err(Error::InvalidState());
+    return (*state_)->budget.charge(bytes);
+}
+
+auto StreamDecoder::read_row(mut_ref<u8[]> output) -> WebpResult<empty> {
+    if (! state_) return Err(Error::InvalidState());
+    auto& state = **state_;
+    if (state.failed || state.next >= state.header.height) return Err(Error::InvalidState());
+    if (output.len() != usize(state.header.width.to_primitive()) * usize(4))
+        return Err(Error::InvalidData());
+    auto read = state.read_row(output);
+    if (read.is_err()) state.failed = true;
+    return read;
+}
+
+auto StreamDecoder::finish() -> WebpResult<empty> {
+    if (! state_ || (*state_)->failed) return Err(Error::InvalidState());
+    auto& state = **state_;
+    if (state.complete) return Ok(empty {});
+    auto finished = state.finish();
+    if (finished.is_err()) state.failed = true;
+    return finished;
+}
+
 auto StreamDecoder::decode(rstd::alloc::SharedAllocator output_memory) && -> WebpResult<Image> {
-    if (state_.is_none()) return Err(Error::InvalidState());
-    auto       state     = state_.take().unwrap();
-    const auto header    = state->header;
-    auto       allocated = raster(header, state->max_output_bytes, rstd::move(output_memory));
-    if (allocated.is_err()) return Err(allocated.unwrap_err());
-    auto          pixels = allocated.unwrap();
-    auto          output = pixels.view_mut();
-    WorkingBudget budget(state->max_working_bytes, state->working.clone());
-    bool          has_alpha = false;
-    auto          image     = state->image.is_some()
-                                  ? WebpResult<EncodedImage>(Ok(state->image.unwrap()))
-                                  : locate_image(state->reader, header, output, budget, has_alpha);
-    if (image.is_err()) return Err(image.unwrap_err());
-    auto decoded = decode_image(state->reader, image.unwrap(), output, has_alpha, budget);
-    if (decoded.is_err()) return Err(decoded.unwrap_err());
-    auto finished = finish_riff(state->reader);
-    if (finished.is_err()) return Err(finished.unwrap_err());
-    return Ok(Image { header, rstd::move(pixels) });
+    if (! state_ || (*state_)->rows || (*state_)->complete || (*state_)->failed)
+        return Err(Error::InvalidState());
+    auto state = state_.take().unwrap();
+    auto pixels =
+        rstd_try(raster(state->header, state->max_output_bytes, rstd::move(output_memory)));
+    auto rows =
+        rstd_try(ImageRows::open(state->reader, state->header, state->image.take(), state->budget));
+    rstd_try(rows.read_all(pixels.view_mut()));
+    rstd_try(finish_riff(state->reader));
+    return Ok(Image { state->header, rstd::move(pixels) });
 }
 
 auto decode(slice<u8> bytes, DecodeLimits limits, usize max_working_bytes) -> WebpResult<Image> {

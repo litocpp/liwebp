@@ -493,63 +493,21 @@ struct RgbRow {
     }
 };
 
-template<bool paired>
-void upsample_rows(RgbRow top, RgbRow bottom, ChromaRow upper, ChromaRow lower) noexcept {
-    constexpr unsigned round2      = 0x00020002u;
-    constexpr unsigned round4      = 0x00080008u;
-    const auto         width       = top.luma.len();
-    auto               u           = upper.packed(usize());
-    auto               l           = lower.packed(usize());
-    auto               prev_top    = 3 * u + l;
-    auto               prev_bottom = u + 3 * l;
-    top.write(usize(), (prev_top + round2) >> 2);
-    if constexpr (paired) bottom.write(usize(), (prev_bottom + round2) >> 2);
+void upsample_row(RgbRow output, ChromaRow near, ChromaRow far) noexcept {
+    constexpr unsigned round2   = 0x00020002u;
+    constexpr unsigned round4   = 0x00080008u;
+    const auto         width    = output.luma.len();
+    auto               previous = 3 * near.packed(usize()) + far.packed(usize());
+    output.write(usize(), (previous + round2) >> 2);
 
     const auto last = (width - usize(1)) / usize(2);
     for (usize x(1); x <= last; ++x) {
-        u                   = upper.packed(x);
-        l                   = lower.packed(x);
-        const auto next_top = 3 * u + l;
-        const auto left     = x * usize(2) - usize(1);
-        top.write(left, (3 * prev_top + next_top + round4) >> 4);
-        top.write(left + usize(1), (prev_top + 3 * next_top + round4) >> 4);
-        prev_top = next_top;
-        if constexpr (paired) {
-            const auto next_bottom = u + 3 * l;
-            bottom.write(left, (3 * prev_bottom + next_bottom + round4) >> 4);
-            bottom.write(left + usize(1), (prev_bottom + 3 * next_bottom + round4) >> 4);
-            prev_bottom = next_bottom;
-        }
+        const auto next = 3 * near.packed(x) + far.packed(x);
+        const auto left = x * usize(2) - usize(1);
+        output.write(left, (3 * previous + next + round4) >> 4);
+        output.write(left + usize(1), (previous + 3 * next + round4) >> 4);
+        previous = next;
     }
-    if (width % usize(2) == usize()) {
-        top.write(width - usize(1), (prev_top + round2) >> 2);
-        if constexpr (paired) bottom.write(width - usize(1), (prev_bottom + round2) >> 2);
-    }
-}
-
-void output_rgb(Plane                 y_plane,
-                Plane                 u_plane,
-                Plane                 v_plane,
-                licolor::PixelViewMut output) noexcept {
-    const auto width     = usize(output.width.to_primitive());
-    const int  height    = static_cast<int>(output.height.to_primitive());
-    const auto stride    = output.stride;
-    const auto row_bytes = width * usize(4);
-    const auto rgb       = [&](int row) {
-        return RgbRow { y_plane.row(row).as_ref().subslice(usize(), width),
-                        output.bytes.subslice(usize(row) * stride, row_bytes) };
-    };
-    const auto chroma = [&](int row) {
-        return ChromaRow { u_plane.row(row).as_ref(), v_plane.row(row).as_ref() };
-    };
-    const auto first = chroma(0);
-    upsample_rows<false>(rgb(0), {}, first, first);
-    for (int y = 1; y + 1 < height; y += 2) {
-        upsample_rows<true>(rgb(y), rgb(y + 1), chroma(y / 2), chroma(y / 2 + 1));
-    }
-    if ((height & 1) == 0) {
-        const auto last = chroma(height / 2 - 1);
-        upsample_rows<false>(rgb(height - 1), {}, last, last);
-    }
+    if (width % usize(2) == usize()) output.write(width - usize(1), (previous + round2) >> 2);
 }
 } // namespace liwebp

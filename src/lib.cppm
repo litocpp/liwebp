@@ -45,7 +45,8 @@ struct Image {
 };
 
 struct DecodeLimits {
-    usize                 max_input_bytes { 256 * 1024 * 1024 };
+    usize max_input_bytes { 256 * 1024 * 1024 };
+    // Limits complete output rasters. Row decoding writes to caller-provided storage.
     usize                 max_output_bytes { 256 * 1024 * 1024 };
     limediameta::Metadata metadata {};
 };
@@ -127,6 +128,13 @@ public:
     }
     auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
     auto info() const&& -> const Header& = delete;
+
+    // Reserve caller scratch space before the first row or full decode.
+    auto reserve_working_bytes(usize bytes) -> WebpResult<empty>;
+    // Each call writes one complete straight RGBA8 row.
+    auto read_row(mut_ref<u8[]> output) -> WebpResult<empty>;
+    // Drain unread rows and validate the remaining RIFF chunks, including metadata.
+    auto finish() -> WebpResult<empty>;
 
     // On success, consumes the declared RIFF container and returns straight RGBA8.
     auto decode(rstd::alloc::SharedAllocator output = {}) && -> WebpResult<Image>;

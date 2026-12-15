@@ -270,11 +270,8 @@ auto subsample(unsigned size, unsigned bits) noexcept -> unsigned {
     return (size + (1u << bits) - 1) >> bits;
 }
 
-auto read_entropy_image(Bits&          bits,
-                        unsigned       width,
-                        unsigned       height,
-                        bool           main_image,
-                        WorkingBudget& budget) -> WebpResult<ImageStream>;
+auto read_entropy_image(Bits& bits, unsigned width, unsigned height, WorkingBudget& budget)
+    -> WebpResult<ImageStream>;
 
 auto read_prefix_groups(Bits&          bits,
                         unsigned       width,
@@ -292,7 +289,7 @@ auto read_prefix_groups(Bits&          bits,
         const auto rows   = subsample(height, result.tile_bits);
         if (bits.eof()) return Err(Error::UnexpectedEof());
 
-        auto selectors = read_entropy_image(bits, result.tile_width, rows, false, budget);
+        auto selectors = read_entropy_image(bits, result.tile_width, rows, budget);
         if (selectors.is_err()) return Err(selectors.unwrap_err());
         result.selectors = selectors.unwrap();
         for (auto value : result.selectors.values.as_slice()) {
@@ -385,11 +382,26 @@ auto read_literal(auto read, unsigned green) -> WebpResult<u32> {
     return Ok(u32(argb(alpha.unwrap(), red.unwrap(), green, blue.unwrap())));
 }
 
-auto read_entropy_image(Bits&          bits,
-                        unsigned       width,
-                        unsigned       height,
-                        bool           main_image,
-                        WorkingBudget& budget) -> WebpResult<ImageStream> {
+struct EntropyRows {
+    unsigned      width;
+    unsigned      height;
+    unsigned      cache_bits;
+    PrefixGroups  model;
+    PrefixLookups lookups;
+    ImageStream   history;
+    ImageStream   cache;
+    unsigned      y = 0;
+    usize         copy_left {};
+    usize         distance {};
+
+    auto read_row(Bits& bits) -> WebpResult<slice<u32>>;
+};
+
+auto open_entropy(Bits&          bits,
+                  unsigned       width,
+                  unsigned       height,
+                  bool           main_image,
+                  WorkingBudget& budget) -> WebpResult<EntropyRows> {
     unsigned cache_bits = 0;
     if (bits.read(1)) {
         cache_bits = bits.read(4);
@@ -400,38 +412,64 @@ auto read_entropy_image(Bits&          bits,
     const auto cache_size = cache_bits == 0 ? 0u : 1u << cache_bits;
     auto       groups     = read_prefix_groups(bits, width, height, main_image, cache_size, budget);
     if (groups.is_err()) return Err(groups.unwrap_err());
-    const auto model = groups.unwrap();
 
-    const auto size  = usize(width) * usize(height);
-    auto       image = make_working_buffer<u32>(budget, size);
-    if (image.is_err()) return Err(image.unwrap_err());
-    auto output        = image.unwrap();
-    auto cache_storage = make_working_buffer<u32>(budget, usize(cache_size));
-    if (cache_storage.is_err()) return Err(cache_storage.unwrap_err());
-    auto cache = cache_storage.unwrap();
+    // Distance codes reach at most 2^20 - 120 pixels, or 7 * width + 8 for nearby
+    // offsets. Round up to whole rows so a row never straddles the ring boundary.
+    constexpr unsigned window = 1u << 20;
+    const auto         rows = main_image ? rstd::min(height, (window + width - 1) / width) : height;
+    auto               history = make_working_buffer<u32>(budget, usize(width) * usize(rows));
+    if (history.is_err()) return Err(history.unwrap_err());
+    auto cache = make_working_buffer<u32>(budget, usize(cache_size));
+    if (cache.is_err()) return Err(cache.unwrap_err());
+    auto model = groups.unwrap();
     // Small images finish before the prefix tables can pay for construction.
-    const auto lookups  = size < usize(512)
-                              ? PrefixLookups {}
-                              : make_prefix_lookups(model.groups.values.as_slice(), budget);
-    auto       position = usize();
+    auto lookups = width * height < 512
+                       ? PrefixLookups {}
+                       : make_prefix_lookups(model.groups.values.as_slice(), budget);
+    return Ok(EntropyRows { width,
+                            height,
+                            cache_bits,
+                            rstd::move(model),
+                            rstd::move(lookups),
+                            history.unwrap(),
+                            cache.unwrap() });
+}
+
+auto EntropyRows::read_row(Bits& bits) -> WebpResult<slice<u32>> {
+    if (y >= height) return Err(Error::InvalidState());
+    const auto size     = usize(width) * usize(height);
+    const auto start    = usize(y) * usize(width);
+    const auto capacity = history.values.len();
+    const auto first    = start % capacity;
+    const auto end      = first + usize(width);
+    auto       cursor   = first;
     auto       emit     = [&](u32 pixel) {
-        output.values[position++] = pixel;
+        history.values[cursor++] = pixel;
         if (cache_bits != 0) {
             const Word hash = pixel.to_primitive() * Word(0x1e35a7bdu);
             cache.values[usize(hash >> (32 - cache_bits))] = pixel;
         }
     };
-
+    const auto copy = [&] {
+        const auto count = rstd::min(copy_left, end - cursor);
+        copy_left -= count;
+        const auto stop = cursor + count;
+        while (cursor < stop) {
+            const auto source =
+                cursor < distance ? cursor + capacity - distance : cursor - distance;
+            emit(history.values[source]);
+        }
+    };
+    if (copy_left != usize()) copy();
     const auto tile_pixels = 1u << model.tile_bits;
-    while (position < size) {
+    while (cursor < end) {
         usize group_index {};
-        auto  tile_end = size;
+        auto  tile_end = end;
         if (model.tile_bits != 0) {
-            const auto index     = static_cast<unsigned>(position.to_primitive());
-            const auto x         = index % width;
-            group_index          = model.index_at(x, index / width);
+            const auto x         = static_cast<unsigned>((cursor - first).to_primitive());
+            group_index          = model.index_at(x, y);
             const auto remaining = tile_pixels - (x & (tile_pixels - 1));
-            tile_end             = position + usize(rstd::cmp::min(width - x, remaining));
+            tile_end             = cursor + usize(rstd::cmp::min(width - x, remaining));
         }
         const auto& group = model.groups.values[group_index];
         auto        read  = [&](usize channel) {
@@ -440,7 +478,7 @@ auto read_entropy_image(Bits&          bits,
                                    : lookups.groups.values[group_index][channel];
             return group.codes[channel].read(bits, table);
         };
-        while (position < tile_end) {
+        while (cursor < tile_end) {
             auto decoded = read(usize(0));
             if (decoded.is_err()) return Err(decoded.unwrap_err());
             const auto symbol = decoded.unwrap();
@@ -449,25 +487,36 @@ auto read_entropy_image(Bits&          bits,
                 if (pixel.is_err()) return Err(pixel.unwrap_err());
                 emit(pixel.unwrap());
             } else if (symbol < cached_colors) {
-                const auto count = usize(prefix_value(bits, symbol - literals));
+                copy_left = usize(prefix_value(bits, symbol - literals));
                 if (bits.eof()) return Err(Error::UnexpectedEof());
                 auto decoded_distance = read(usize(4));
                 if (decoded_distance.is_err()) return Err(decoded_distance.unwrap_err());
-                const auto distance =
-                    pixel_distance(width, prefix_value(bits, decoded_distance.unwrap()));
+                distance = pixel_distance(width, prefix_value(bits, decoded_distance.unwrap()));
                 if (bits.eof()) return Err(Error::UnexpectedEof());
-                if (distance > position || count > size - position)
+                const auto position = start + (cursor - first);
+                if (distance > position || distance > capacity || copy_left > size - position)
                     return Err(Error::InvalidData());
-                const auto end = position + count;
-                while (position < end) emit(output.values[position - distance]);
+                copy();
             } else {
-                const auto index = symbol - cached_colors;
-                if (index >= cache_size) return Err(Error::InvalidData());
-                emit(cache.values[usize(index)]);
+                const auto index = usize(symbol - cached_colors);
+                if (index >= cache.values.len()) return Err(Error::InvalidData());
+                emit(cache.values[index]);
             }
         }
     }
-    return Ok(rstd::move(output));
+    ++y;
+    return Ok(history.values.as_slice().subslice(first, usize(width)));
+}
+
+auto read_entropy_image(Bits& bits, unsigned width, unsigned height, WorkingBudget& budget)
+    -> WebpResult<ImageStream> {
+    auto rows = open_entropy(bits, width, height, false, budget);
+    if (rows.is_err()) return Err(rows.unwrap_err());
+    while (rows->y < height) {
+        auto row = rows->read_row(bits);
+        if (row.is_err()) return Err(row.unwrap_err());
+    }
+    return Ok(rstd::move(rows->history));
 }
 
 auto add_pixels(Word pixel, Word residual) noexcept -> Word {
@@ -570,30 +619,32 @@ struct Transform {
     ImageStream   image;
 };
 
-void inverse_predictor(mut_ref<u32[]> pixels, const Transform& transform, unsigned height) {
-    const auto width      = transform.width;
-    const auto tile_width = 1u << transform.bits;
-    const auto tiles      = subsample(width, transform.bits);
-    pixels[usize()]       = u32(add_pixels(pixels[usize()].to_primitive(), opaque_black));
-    for (unsigned x = 1; x < width; ++x) {
-        const auto i = usize(x);
-        pixels[i] = u32(add_pixels(pixels[i].to_primitive(), pixels[i - usize(1)].to_primitive()));
-    }
-    for (unsigned y = 1; y < height; ++y) {
-        const auto row   = usize(y * width);
-        const auto upper = row - usize(width);
-        pixels[row] = u32(add_pixels(pixels[row].to_primitive(), pixels[upper].to_primitive()));
-        auto tile   = (y >> transform.bits) * tiles;
+void inverse_predictor(mut_ref<u32[]> pixels, const Transform& transform, unsigned y) {
+    const auto width = transform.width;
+    const auto row   = usize(width);
+    const auto first = y == 0 ? opaque_black : pixels[usize()].to_primitive();
+    pixels[row]      = u32(add_pixels(pixels[row].to_primitive(), first));
+    if (y == 0) {
+        for (unsigned x = 1; x < width; ++x) {
+            const auto i = row + usize(x);
+            pixels[i] =
+                u32(add_pixels(pixels[i].to_primitive(), pixels[i - usize(1)].to_primitive()));
+        }
+    } else {
+        const auto tile_width = 1u << transform.bits;
+        auto       tile       = (y >> transform.bits) * subsample(width, transform.bits);
         for (unsigned x = 1; x < width; ++tile) {
             const auto end  = rstd::cmp::min(width, (x & ~(tile_width - 1)) + tile_width);
             const auto mode = channel(transform.image.values[usize(tile)].to_primitive(), 8);
             [[unsafe]] {
-                prediction_kernels[usize(mode)](
-                    pixels, row + usize(x), upper + usize(x), usize(end - x));
+                prediction_kernels[usize(mode)](pixels, row + usize(x), usize(x), usize(end - x));
             }
             x = end;
         }
     }
+    // Later transforms must not alter the predictor context for the next row.
+    rstd::slice_::copy_from_slice(pixels.subslice(usize(), row),
+                                  pixels.as_ref().subslice(row, row));
 }
 
 auto signed_byte(unsigned value) noexcept -> int {
@@ -619,62 +670,62 @@ void restore_color(mut_ref<u32[]> pixels, ColorMultipliers multipliers) noexcept
     }
 }
 
-void inverse_color(mut_ref<u32[]> pixels, const Transform& transform, unsigned height) {
+void inverse_color(mut_ref<u32[]> pixels, const Transform& transform, unsigned y) {
     const auto width      = transform.width;
     const auto tile_width = 1u << transform.bits;
-    const auto tiles      = subsample(width, transform.bits);
-    for (unsigned y = 0; y < height; ++y) {
-        auto tile = (y >> transform.bits) * tiles;
-        for (unsigned x = 0; x < width; x += tile_width, ++tile) {
-            const auto count  = rstd::cmp::min(tile_width, width - x);
-            const auto packed = transform.image.values[usize(tile)].to_primitive();
-            restore_color(pixels.subslice(usize(y * width + x), usize(count)),
-                          { signed_byte(channel(packed, 0)),
-                            signed_byte(channel(packed, 8)),
-                            signed_byte(channel(packed, 16)) });
-        }
+    auto       tile       = (y >> transform.bits) * subsample(width, transform.bits);
+    for (unsigned x = 0; x < width; x += tile_width, ++tile) {
+        const auto count  = rstd::cmp::min(tile_width, width - x);
+        const auto packed = transform.image.values[usize(tile)].to_primitive();
+        restore_color(pixels.subslice(usize(x), usize(count)),
+                      { signed_byte(channel(packed, 0)),
+                        signed_byte(channel(packed, 8)),
+                        signed_byte(channel(packed, 16)) });
     }
 }
 
-auto inverse_index(ImageStream&     pixels,
-                   const Transform& transform,
-                   unsigned         height,
-                   WorkingBudget&   budget) -> WebpResult<empty> {
-    const auto width        = transform.width;
-    const auto packed_width = subsample(width, transform.bits);
-    const auto index_bits   = 8u >> transform.bits;
-    const auto mask         = (1u << index_bits) - 1;
-    const auto group_mask   = (1u << transform.bits) - 1;
+void inverse_index(mut_ref<u32[]> pixels, const Transform& transform) {
+    const auto index_bits = 8u >> transform.bits;
+    const auto mask       = (1u << index_bits) - 1;
+    const auto group_mask = (1u << transform.bits) - 1;
 
-    // Widths can be unchanged for a one-pixel image even when indices are packed.
-    ImageStream expanded;
-    if (packed_width != width) {
-        auto storage = make_working_buffer<u32>(budget, usize(width) * usize(height));
-        if (storage.is_err()) return Err(storage.unwrap_err());
-        expanded = storage.unwrap();
+    // Expand in reverse so the packed indices survive until their last use.
+    for (unsigned x = transform.width; x != 0;) {
+        --x;
+        const auto pack  = channel(pixels[usize(x >> transform.bits)].to_primitive(), 8);
+        const auto index = usize((pack >> ((x & group_mask) * index_bits)) & mask);
+        pixels[usize(x)] =
+            index < transform.image.values.len() ? transform.image.values[index] : u32();
     }
-    auto output = packed_width == width ? pixels.values.deref_mut() : expanded.values.deref_mut();
-    for (unsigned y = 0; y < height; ++y) {
-        for (unsigned x = 0; x < width; ++x) {
-            const auto source = usize(y * packed_width + (x >> transform.bits));
-            const auto pack   = channel(pixels.values[source].to_primitive(), 8);
-            const auto index  = usize((pack >> ((x & group_mask) * index_bits)) & mask);
-            output[usize(y * width + x)] =
-                index < transform.image.values.len() ? transform.image.values[index] : u32();
-        }
-    }
-    if (packed_width != width) pixels = rstd::move(expanded);
-    return Ok(empty {});
 }
 } // namespace
 
-auto decode_vp8l(slice<u8> image_stream, Header header, WorkingBudget& budget)
-    -> WebpResult<WorkingBuffer<u32>> {
+struct Vp8lRows::State {
+    WorkingReservation  reservation;
+    Bits                bits;
+    array<Transform, 4> transforms;
+    unsigned            count;
+    EntropyRows         entropy;
+    usize               above;
+    ImageStream         scratch;
+};
+
+Vp8lRows::Vp8lRows(Storage state) noexcept: state_(rstd::move(state)) {
+}
+Vp8lRows::Vp8lRows(Vp8lRows&&) noexcept                    = default;
+auto Vp8lRows::operator=(Vp8lRows&&) noexcept -> Vp8lRows& = default;
+Vp8lRows::~Vp8lRows()                                      = default;
+
+auto Vp8lRows::open(slice<u8> payload, Header header, WorkingBudget& budget)
+    -> WebpResult<Vp8lRows> {
     auto       width  = header.width.to_primitive();
     const auto height = header.height.to_primitive();
     if (width == 0 || height == 0 || width > 16384 || height > 16384)
         return Err(Error::InvalidData());
-    Bits                bits(image_stream);
+    auto reserved = budget.reserve(usize(sizeof(State)));
+    if (reserved.is_err()) return Err(reserved.unwrap_err());
+    usize               above {};
+    Bits                bits(payload);
     array<Transform, 4> transforms;
     unsigned            count = 0, seen = 0;
     while (bits.read(1)) {
@@ -691,7 +742,7 @@ auto decode_vp8l(slice<u8> image_stream, Header header, WorkingBudget& budget)
             if (bits.eof()) return Err(Error::UnexpectedEof());
             transform.bits = colors <= 2 ? 3 : colors <= 4 ? 2 : colors <= 16 ? 1 : 0;
             width          = subsample(width, transform.bits);
-            auto palette   = read_entropy_image(bits, colors, 1, false, budget);
+            auto palette   = read_entropy_image(bits, colors, 1, budget);
             if (palette.is_err()) return Err(palette.unwrap_err());
             transform.image = palette.unwrap();
             Word previous   = 0;
@@ -702,14 +753,12 @@ auto decode_vp8l(slice<u8> image_stream, Header header, WorkingBudget& budget)
         } else if (transform.kind != TransformKind::SubtractGreen) {
             transform.bits = bits.read(3) + 2;
             if (bits.eof()) return Err(Error::UnexpectedEof());
-            auto data = read_entropy_image(bits,
-                                           subsample(width, transform.bits),
-                                           subsample(height, transform.bits),
-                                           false,
-                                           budget);
+            auto data = read_entropy_image(
+                bits, subsample(width, transform.bits), subsample(height, transform.bits), budget);
             if (data.is_err()) return Err(data.unwrap_err());
             transform.image = data.unwrap();
             if (transform.kind == TransformKind::Predictor) {
+                above = usize(width);
                 for (auto pixel : transform.image.values.as_slice())
                     if (channel(pixel.to_primitive(), 8) > 13) return Err(Error::InvalidData());
             }
@@ -717,33 +766,54 @@ auto decode_vp8l(slice<u8> image_stream, Header header, WorkingBudget& budget)
     }
     if (bits.eof()) return Err(Error::UnexpectedEof());
 
-    auto entropy = read_entropy_image(bits, width, height, true, budget);
+    ImageStream scratch;
+    if (count != 0) {
+        auto storage = make_working_buffer<u32>(budget, above + usize(header.width.to_primitive()));
+        if (storage.is_err()) return Err(storage.unwrap_err());
+        scratch = storage.unwrap();
+    }
+    auto entropy = open_entropy(bits, width, height, true, budget);
     if (entropy.is_err()) return Err(entropy.unwrap_err());
-    auto pixels = entropy.unwrap();
-    while (count != 0) {
-        auto& transform = transforms[usize(--count)];
+    auto state = Storage::try_make_in(budget.allocator(),
+                                      State { reserved.unwrap(),
+                                              bits,
+                                              rstd::move(transforms),
+                                              count,
+                                              entropy.unwrap(),
+                                              above,
+                                              rstd::move(scratch) });
+    if (state.is_err()) return Err(Error::Allocation());
+    return Ok(Vp8lRows(state.unwrap()));
+}
+
+auto Vp8lRows::read_row() -> WebpResult<slice<u32>> {
+    auto&      state = *state_;
+    const auto y     = state.entropy.y;
+    auto       row   = state.entropy.read_row(state.bits);
+    if (row.is_err()) {
+        state.entropy.y = state.entropy.height;
+        return Err(row.unwrap_err());
+    }
+    if (state.count == 0) return row;
+    auto       scratch = state.scratch.values.deref_mut();
+    auto       pixels  = scratch.subslice(state.above, scratch.len() - state.above);
+    const auto entropy = row.unwrap();
+    rstd::slice_::copy_from_slice(pixels.subslice(usize(), entropy.len()), entropy);
+    for (unsigned i = state.count; i != 0;) {
+        const auto& transform = state.transforms[usize(--i)];
         switch (transform.kind) {
-        case TransformKind::Predictor:
-            inverse_predictor(pixels.values.deref_mut(), transform, height);
-            break;
-        case TransformKind::Color:
-            inverse_color(pixels.values.deref_mut(), transform, height);
-            break;
+        case TransformKind::Predictor: inverse_predictor(scratch, transform, y); break;
+        case TransformKind::Color: inverse_color(pixels, transform, y); break;
         case TransformKind::SubtractGreen:
-            for (usize i {}; i < pixels.values.len(); ++i) {
-                const auto p     = pixels.values[i].to_primitive();
-                const auto g     = channel(p, 8);
-                pixels.values[i] = u32(add_pixels(p, argb(0, g, 0, g)));
+            for (usize x {}; x < usize(transform.width); ++x) {
+                const auto p = pixels[x].to_primitive();
+                const auto g = channel(p, 8);
+                pixels[x]    = u32(add_pixels(p, argb(0, g, 0, g)));
             }
             break;
-        case TransformKind::Index: {
-            auto expanded = inverse_index(pixels, transform, height, budget);
-            if (expanded.is_err()) return Err(expanded.unwrap_err());
-            break;
+        case TransformKind::Index: inverse_index(pixels, transform); break;
         }
-        }
-        transform.image = ImageStream {};
     }
-    return Ok(rstd::move(pixels));
+    return Ok(pixels.as_ref());
 }
 } // namespace liwebp

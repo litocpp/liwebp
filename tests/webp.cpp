@@ -125,14 +125,56 @@ TEST(Webp, StaticVariantsMatchReferenceRgba) {
         EXPECT_TRUE(image.header.pixel_format() == licolor::PixelFormat::Rgba8);
         EXPECT_TRUE(image.pixels.format() == licolor::PixelFormat::Rgba8);
         const auto row_bytes = usize(test.width.to_primitive()) * usize(4);
+        auto       decoder =
+            liwebp::StreamDecoder::open(io::Cursor(test.encoded), { .max_output_bytes = row_bytes })
+                .unwrap();
+        array<u8, 32> row {};
         for (u32 y {}; y < test.height; ++y) {
             const auto offset   = usize(y.to_primitive()) * row_bytes;
             const auto expected = test.pixels.len() == row_bytes
                                       ? test.pixels
                                       : test.pixels.subslice(offset, row_bytes);
             EXPECT_EQ(image.pixels.bytes().subslice(offset, row_bytes), expected);
+            ASSERT_TRUE(decoder.read_row(row.as_mut_slice().subslice(usize(), row_bytes)).is_ok());
+            EXPECT_EQ(row.as_slice().subslice(usize(), row_bytes), expected);
         }
+        EXPECT_TRUE(decoder.finish().is_ok());
     }
+}
+
+TEST(Webp, FinishesPartialReadOnceAndStopsAtRiffBoundary) {
+    Vec<u8> bytes;
+    bytes.extend_from_slice(alpha);
+    bytes.extend_from_slice("next"_bytes);
+    usize position {};
+    auto  decoder =
+        stream({ bytes.as_slice(), mut_ref<usize>::from_ref(position), usize(1) }).unwrap();
+    array<u8, 12> row {};
+    EXPECT_TRUE(decoder.read_row({}).unwrap_err().is_InvalidData());
+    ASSERT_TRUE(decoder.read_row(row.as_mut_slice()).is_ok());
+    EXPECT_TRUE(decoder.reserve_working_bytes(usize()).unwrap_err().is_InvalidState());
+    EXPECT_TRUE(rstd::move(decoder).decode().unwrap_err().is_InvalidState());
+    EXPECT_LT(position, alpha.len());
+    ASSERT_TRUE(decoder.finish().is_ok());
+    EXPECT_EQ(position, alpha.len());
+    EXPECT_TRUE(decoder.finish().is_ok());
+    EXPECT_TRUE(decoder.read_row(row.as_mut_slice()).unwrap_err().is_InvalidState());
+
+    auto truncated =
+        liwebp::StreamDecoder::open(io::Cursor(alpha.subslice(usize(), alpha.len() - usize(1))))
+            .unwrap();
+    ASSERT_TRUE(truncated.read_row(row.as_mut_slice()).is_ok());
+    EXPECT_TRUE(truncated.finish().unwrap_err().is_UnexpectedEof());
+    EXPECT_TRUE(truncated.finish().unwrap_err().is_InvalidState());
+}
+
+TEST(Webp, ReservesWorkingBytesBeforeReadingRows) {
+    auto decoder = liwebp::StreamDecoder::open(io::Cursor(lossless), {}, usize(8192)).unwrap();
+    EXPECT_TRUE(decoder.reserve_working_bytes(usize(8193)).unwrap_err().is_LimitExceeded());
+    ASSERT_TRUE(decoder.reserve_working_bytes(usize(8191)).is_ok());
+    array<u8, 12> row {};
+    EXPECT_TRUE(decoder.read_row(row.as_mut_slice()).unwrap_err().is_LimitExceeded());
+    EXPECT_TRUE(decoder.read_row(row.as_mut_slice()).unwrap_err().is_InvalidState());
 }
 
 TEST(Webp, ResumesAfterShortAndInterruptedProbeAndStopsAtRiffEnd) {
@@ -438,4 +480,59 @@ TEST(WebpAnimation, CollectsPaddedXmpAndPrefixedExifOnlyAtRiffLevel) {
     EXPECT_EQ(*metadata.bytes(PacketKind::Xmp), "abc"_bytes);
     auto exif = metadata.exif().unwrap().unwrap();
     EXPECT_EQ(*exif.orientation(), 6_u16);
+}
+
+TEST(Webp, FiltersAndUpsamplesAcrossMacroblockRows) {
+    // 247x131 VP8. Full YUV planes alone would exceed 48 KiB.
+    constexpr auto encoded = "\x52\x49\x46\x46\xa6\x00\x00\x00\x57\x45\x42\x50\x56\x50\x38\x20"
+                             "\x9a\x00\x00\x00\x32\x0e\x00\x9d\x01\x2a\xf7\x00\x83\x00\x3f\xfd"
+                             "\xfe\xff\x7f\xbf\xbe\xbf\xbf\x90\x27\xf2\x3f\x89\x69\x6e\xde\xef"
+                             "\xc0\x26\xd9\x13\xfe\x15\xc2\xdf\xf9\x4f\xb0\xaa\x01\x7b\x3c\xa2"
+                             "\x1f\x10\x6e\xb0\x76\xe3\x42\x3b\xe0\x5f\xff\xe8\x92\xe6\x13\x38"
+                             "\xfe\xbc\x6f\xa8\xf8\x99\x6e\x2d\x79\x75\x7e\xff\x48\x99\x13\x22"
+                             "\x4b\x3d\x10\x98\x3a\x19\x99\x66\x7e\x2f\xf5\x6f\x97\x4d\x57\x06"
+                             "\xd7\x43\x1c\xba\xdd\x52\x81\x45\xd1\xbe\x79\x99\x1c\xff\x23\xd4"
+                             "\x66\x26\x4b\xd9\x40\xb8\x38\xf3\x58\xd8\x3d\xbb\xb0\x00\x00\xfe"
+                             "\xcb\xd6\x26\xe7\xa6\x70\xf2\x5f\x72\x05\x3d\x18\xce\xf8\x2c\x9a"
+                             "\xb9\x4e\x88\x67\xba\x59\xb6\xa3\x3e\x86\x0d\x42\x00\x00"_bytes;
+    auto decoder = liwebp::StreamDecoder::open(io::Cursor(encoded), {}, usize(32 * 1024)).unwrap();
+    array<u8, 247 * 4> row {};
+    for (unsigned y = 0; y < 131; ++y) {
+        ASSERT_TRUE(decoder.read_row(row.as_mut_slice()).is_ok());
+        const auto pixel = row.as_slice().subslice(usize(125 * 4), usize(4));
+        if (y == 15) EXPECT_EQ(pixel, "\x5a\x7a\x96\xff"_bytes);
+        if (y == 16) EXPECT_EQ(pixel, "\x5d\x7d\x99\xff"_bytes);
+        if (y == 17) EXPECT_EQ(pixel, "\x5e\x7e\x9a\xff"_bytes);
+        if (y == 127) EXPECT_EQ(pixel, "\x72\x92\xb0\xff"_bytes);
+        if (y == 130) EXPECT_EQ(pixel, "\x72\x91\xb2\xff"_bytes);
+    }
+    EXPECT_TRUE(decoder.read_row(row.as_mut_slice()).unwrap_err().is_InvalidState());
+    EXPECT_TRUE(decoder.finish().is_ok());
+}
+
+TEST(Webp, LosslessCopiesAcrossRowsAtMaximumDistance) {
+    // 1024x1284, with overlapping runs of 4096 pixels. At row 1024 a copy
+    // reaches back 2^20 - 120 pixels, so its last 120 pixels change color.
+    Vec<u8> bytes;
+    bytes.extend_from_slice("RIFF\x02\x02\x00\x00WEBPVP8L"
+                            "\xf5\x01\x00\x00\x2f\xff\xc3\x40\x01\x10\x08\x24\xef\xaf\x0e\x50"
+                            "\x44\xff\x1f\x70\x32\xff\xc5"_bytes);
+    for (int i = 0; i < 127; ++i) bytes.extend_from_slice("\x7f\xfe\xe7"_bytes);
+    bytes.extend_from_slice("\x7f\xfe\xff\xff\xbf\xff"_bytes);
+    for (int i = 0; i < 31; ++i) bytes.extend_from_slice("\xf9\x9f\xff"_bytes);
+    bytes.extend_from_slice("\xf9\x1f\x00"_bytes);
+
+    auto decoder =
+        liwebp::StreamDecoder::open(io::Cursor(bytes.as_slice()), {}, usize(4608 * 1024)).unwrap();
+    array<u8, 4096> row {};
+    for (unsigned y = 0; y < 1284; ++y) {
+        ASSERT_TRUE(decoder.read_row(row.as_mut_slice()).is_ok());
+        const auto green = y < 4 || (y >= 1024 && y < 1028);
+        EXPECT_EQ(row[1_usize], u8(green ? 1 : 0));
+        if (y == 1027) {
+            EXPECT_EQ(row[usize(903 * 4 + 1)], 1_u8);
+            EXPECT_EQ(row[usize(904 * 4 + 1)], 0_u8);
+        }
+    }
+    EXPECT_TRUE(decoder.finish().is_ok());
 }
