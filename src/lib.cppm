@@ -10,6 +10,7 @@ using namespace rstd::prelude;
 namespace liwebp
 {
 struct StreamDecoderState;
+struct IncrementalDecoderState;
 struct AnimationDecoderState;
 } // namespace liwebp
 
@@ -73,7 +74,39 @@ struct AnimationFrame {
     licolor::PixelBuffer pixels;
 };
 
+auto matches_signature_prefix(slice<u8> bytes) noexcept -> bool;
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
+
+struct IncrementalStep {
+    enum class Status
+    {
+        NeedInput,
+        Metadata,
+        Row,
+        Complete
+    };
+    Status status;
+    Header header {};
+    u32    y {};
+};
+
+class IncrementalDecoder {
+    using Storage = Box<IncrementalDecoderState, rstd::alloc::SharedAllocator>;
+    Option<Storage> state_;
+    explicit IncrementalDecoder(Storage state) noexcept;
+
+public:
+    IncrementalDecoder(IncrementalDecoder&&) noexcept;
+    auto operator=(IncrementalDecoder&&) noexcept -> IncrementalDecoder&;
+    ~IncrementalDecoder();
+    static auto make(DecodeLimits                 limits            = {},
+                     usize                        max_working_bytes = usize(256 * 1024 * 1024),
+                     rstd::alloc::SharedAllocator working = {}) -> WebpResult<IncrementalDecoder>;
+    auto        reserve_working_bytes(usize bytes) -> WebpResult<empty>;
+    // Prefixes may move but must retain all preceding bytes. Supply one RGBA row after Metadata.
+    auto advance(slice<u8> prefix, bool final, mut_ref<u8[]> row = {})
+        -> WebpResult<IncrementalStep>;
+};
 
 class StreamDecoder {
     using Storage = Box<StreamDecoderState, rstd::alloc::SharedAllocator>;

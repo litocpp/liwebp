@@ -87,13 +87,23 @@ auto chunk_kind(unsigned tag) noexcept -> ChunkKind {
 }
 
 struct RiffReader {
-    ReadBox               input;
+    Option<ReadBox>       input;
     usize                 remaining;
     limediameta::Metadata metadata {};
+    slice<u8>             prefix {};
+    usize                 total {};
 
     auto read(mut_ref<u8[]> bytes) -> WebpResult<empty> {
         if (bytes.len() > remaining) return Err(Error::InvalidData());
-        auto result = read_input(input, bytes);
+        if (! input) {
+            const auto pos = total - remaining;
+            if (pos > prefix.len() || bytes.len() > prefix.len() - pos)
+                return Err(Error::UnexpectedEof());
+            rstd::slice_::copy_from_slice(bytes, prefix.subslice(pos, bytes.len()));
+            remaining -= bytes.len();
+            return Ok(empty {});
+        }
+        auto result = read_input(*input, bytes);
         if (result.is_ok()) remaining -= bytes.len();
         return result;
     }
@@ -170,6 +180,15 @@ struct RiffReader {
     }
 };
 
+auto riff_size(slice<u8> riff, usize max_input_bytes) -> WebpResult<usize> {
+    if (! matches_signature(riff)) return Err(Error::InvalidData());
+    const auto size = le32(riff, usize(4));
+    if (size < 12 || size > 0xfffffff6u || size % 2 != 0) return Err(Error::InvalidData());
+    if (u64(size) + u64(8) > u64(max_input_bytes.to_primitive()))
+        return Err(Error::LimitExceeded());
+    return Ok(usize(size) + usize(8));
+}
+
 auto open_riff(ReadBox input, slice<u8> prefix, const DecodeLimits& limits)
     -> WebpResult<RiffReader> {
     const auto max_input_bytes = limits.max_input_bytes;
@@ -180,12 +199,8 @@ auto open_riff(ReadBox input, slice<u8> prefix, const DecodeLimits& limits)
     auto read = read_input(
         input, riff.as_mut_slice().subslice(prefix.len(), riff_header_size - prefix.len()));
     if (read.is_err()) return Err(read.unwrap_err());
-    if (! matches_signature(riff.as_slice())) return Err(Error::InvalidData());
-    const auto size = le32(riff.as_slice(), usize(4));
-    if (size < 12 || size > 0xfffffff6u || size % 2 != 0) return Err(Error::InvalidData());
-    if (u64(size) + u64(8) > u64(max_input_bytes.to_primitive()))
-        return Err(Error::LimitExceeded());
-    return Ok(RiffReader { rstd::move(input), usize(size - 4), limits.metadata });
+    const auto total = rstd_try(riff_size(riff.as_slice(), max_input_bytes));
+    return Ok(RiffReader { Some(rstd::move(input)), total - riff_header_size, limits.metadata });
 }
 
 auto read_extended_header(RiffReader& reader, Chunk chunk) -> WebpResult<ExtendedHeader> {
@@ -237,6 +252,30 @@ auto read_image_header(RiffReader& reader, Chunk chunk) -> WebpResult<EncodedIma
         EncodedImage { image, size, chunk.padding, Some(Vp8Frame { image, first_partition }) });
 }
 
+auto still_header(RiffReader& reader, Option<EncodedImage>& image) -> WebpResult<Header> {
+    Header header {};
+    auto   first = reader.next_chunk();
+    if (first.is_err()) return Err(first.unwrap_err());
+    const auto chunk = first.unwrap();
+
+    if (chunk.kind == ChunkKind::Extended) {
+        auto extended = read_extended_header(reader, chunk);
+        if (extended.is_err()) return Err(extended.unwrap_err());
+        const auto features = extended.unwrap();
+        if (features.animated) return Err(Error::UnsupportedAnimation());
+        header = features.canvas;
+    } else {
+        auto parsed = read_image_header(reader, chunk);
+        if (parsed.is_err()) return Err(parsed.unwrap_err());
+        header = parsed->header;
+        image  = Some(parsed.unwrap());
+    }
+
+    // The still image dimensions must match a VP8 or VP8L bitstream.
+    if (header.width > u32(16384) || header.height > u32(16384)) return Err(Error::InvalidData());
+    return Ok(header);
+}
+
 struct AlphaRows {
     WorkingBuffer<u8> payload;
     Option<Vp8lRows>  compressed;
@@ -260,8 +299,11 @@ struct AlphaRows {
             if (size < width * usize(header.height.to_primitive()))
                 return Err(Error::InvalidData());
         } else {
-            alpha.compressed =
-                Some(rstd_try(Vp8lRows::open(bytes.subslice(usize(1), size), header, budget)));
+            auto opened = Vp8lRows::open(bytes.subslice(usize(1), size), header, budget);
+            // ALPH has a fixed boundary. More VP8 data cannot complete its entropy tables.
+            if (! opened && opened.as_ref().unwrap_err().is_UnexpectedEof())
+                return Err(Error::InvalidData());
+            alpha.compressed = Some(rstd_try(rstd::move(opened)));
         }
         if (alpha.filter != 0) alpha.previous = rstd_try(make_working_buffer<u8>(budget, width));
         return Ok(rstd::move(alpha));
@@ -306,15 +348,24 @@ auto locate_image(RiffReader&        reader,
                   WorkingBudget&     budget,
                   Option<AlphaRows>& alpha) -> WebpResult<EncodedImage> {
     while (reader.remaining != usize()) {
-        auto next = reader.next_chunk();
+        const auto start = reader.remaining;
+        auto       next  = reader.next_chunk();
         if (next.is_err()) return Err(next.unwrap_err());
         const auto chunk = next.unwrap();
+        if (! reader.input && (chunk.kind == ChunkKind::Other || chunk.kind == ChunkKind::Alpha) &&
+            chunk.size + chunk.padding > reader.prefix.len() - (reader.total - reader.remaining)) {
+            reader.remaining = start;
+            return Err(Error::UnexpectedEof());
+        }
         switch (chunk.kind) {
         case ChunkKind::Vp8:
         case ChunkKind::Vp8l: {
             if (alpha && chunk.kind == ChunkKind::Vp8l) return Err(Error::InvalidData());
             auto image = read_image_header(reader, chunk);
-            if (image.is_err()) return image;
+            if (image.is_err()) {
+                if (! reader.input) reader.remaining = start;
+                return image;
+            }
             const auto& header = image->header;
             if (header.width != expected.width || header.height != expected.height)
                 return Err(Error::InvalidData());
@@ -351,20 +402,33 @@ struct ImageRows {
         ImageRows rows;
         auto      image =
             initial ? initial.unwrap() : rstd_try(locate_image(reader, header, budget, rows.alpha));
-        rows.has_alpha   = rows.alpha.is_some() || image.alpha;
         rows.payload     = rstd_try(reader.payload(image.size, image.padding, budget));
         const auto bytes = rows.payload.values.as_slice();
-        if (image.vp8)
-            rows.lossy = Some(rstd_try(Vp8Rows::open(bytes, image.vp8.unwrap(), budget)));
-        else
-            rows.lossless = Some(rstd_try(Vp8lRows::open(bytes, header, budget)));
+        rstd_try(rows.start(bytes, image, budget));
         return Ok(rstd::move(rows));
+    }
+
+    auto start(slice<u8> bytes, const EncodedImage& image, WorkingBudget& budget)
+        -> WebpResult<empty> {
+        has_alpha = alpha.is_some() || image.alpha;
+        if (image.vp8)
+            lossy =
+                Some(rstd_try(Vp8Rows::open(bytes, *image.vp8, budget, Some(usize(image.size)))));
+        else
+            lossless = Some(rstd_try(Vp8lRows::open(bytes, image.header, budget)));
+        return Ok(empty {});
     }
 
     auto read_row(mut_ref<u8[]> rgba) -> WebpResult<empty> {
         if (lossy) {
             rstd_try(lossy->read_row(rgba));
-            if (alpha) return alpha->write_row(rgba);
+            if (alpha) {
+                auto a = alpha->write_row(rgba);
+                // The entire ALPH chunk precedes VP8. No further input can repair it.
+                if (a.is_err() && a.as_ref().unwrap_err().is_UnexpectedEof())
+                    return Err(Error::InvalidData());
+                return a;
+            }
             for (usize i(3); i < rgba.len(); i += usize(4)) rgba[i] = u8(255);
         } else {
             const auto argb = rstd_try(lossless->read_row());
@@ -631,9 +695,18 @@ struct AnimationDecoderState {
     }
 };
 
+auto matches_signature_prefix(slice<u8> bytes) noexcept -> bool {
+    using namespace rstd::literals;
+    const auto matches = [&](usize offset, slice<u8> tag) {
+        if (offset >= bytes.len()) return true;
+        const auto count = rstd::min(bytes.len() - offset, tag.len());
+        return bytes.subslice(offset, count) == tag.subslice(usize(), count);
+    };
+    return matches(usize(), "RIFF"_bytes) && matches(usize(8), "WEBP"_bytes);
+}
+
 auto matches_signature(slice<u8> bytes) noexcept -> bool {
-    return bytes.len() >= riff_header_size && le32(bytes, usize()) == fourcc('R', 'I', 'F', 'F') &&
-           le32(bytes, usize(8)) == fourcc('W', 'E', 'B', 'P');
+    return bytes.len() >= riff_header_size && matches_signature_prefix(bytes);
 }
 
 AnimationDecoder::AnimationDecoder(Storage state) noexcept: state_(Some(rstd::move(state))) {
@@ -717,6 +790,112 @@ auto AnimationDecoder::next_frame(Allocator output) -> WebpResult<Option<Animati
     return result;
 }
 
+struct IncrementalDecoderState {
+    DecodeLimits         limits;
+    WorkingBudget        budget;
+    RiffReader           reader;
+    Header               header;
+    Option<EncodedImage> image;
+    ImageRows            rows;
+    usize                received {}, retry {};
+    u32                  y {};
+    bool                 ending {};
+
+    IncrementalDecoderState(DecodeLimits l, usize bytes, Allocator working)
+        : limits(rstd::move(l)),
+          budget(bytes, rstd::move(working)),
+          reader { None(), usize(), limits.metadata } {}
+
+    auto advance(slice<u8> prefix, bool final, mut_ref<u8[]> row) -> WebpResult<IncrementalStep> {
+        using Status = IncrementalStep::Status;
+        if (prefix.len() < received || (ending && (! final || prefix.len() != received)))
+            return Err(Error::InvalidState());
+        received = prefix.len();
+        ending   = final;
+        if (received > limits.max_input_bytes) return Err(Error::LimitExceeded());
+        if (received < riff_header_size) return Err(Error::UnexpectedEof());
+        reader.prefix = prefix;
+        if (reader.total == usize())
+            reader.total = rstd_try(
+                riff_size(prefix.subslice(usize(), riff_header_size), limits.max_input_bytes));
+        if (header.width == u32()) {
+            reader.remaining = reader.total - riff_header_size;
+            header           = rstd_try(still_header(reader, image));
+            rstd_try(check_raster_size(header, limits.max_output_bytes));
+            return Ok(IncrementalStep { Status::Metadata, header });
+        }
+        if (! image) image = Some(rstd_try(locate_image(reader, header, budget, rows.alpha)));
+        const auto start = reader.total - reader.remaining;
+        if (y == header.height) {
+            if (! final || received < reader.total) return Err(Error::UnexpectedEof());
+            reader.remaining -= image->size + image->padding;
+            rstd_try(finish_riff(reader));
+            return Ok(IncrementalStep { Status::Complete, header });
+        }
+        if (row.len() != usize(header.width.to_primitive()) * usize(4))
+            return Err(Error::InvalidState());
+        const auto bytes = prefix.subslice(start, rstd::min(received - start, image->size));
+        if (! rows.lossy && ! rows.lossless) {
+            if (bytes.len() < retry ||
+                (image->vp8 && bytes.len() < image->vp8->first_partition_size))
+                return Err(Error::UnexpectedEof());
+            auto opened = rows.start(bytes, *image, budget);
+            if (! opened) {
+                // Table construction may require a large prefix. Bound retries on tiny transfers.
+                if (! image->vp8)
+                    retry =
+                        rstd::min(image->size,
+                                  bytes.len() + rstd::cmp::max(usize(1), bytes.len() / usize(4)));
+                return Err(opened.unwrap_err());
+            }
+        } else if (rows.lossy)
+            rows.lossy->update(bytes);
+        else
+            rows.lossless->update(bytes);
+        rstd_try(rows.read_row(row));
+        return Ok(IncrementalStep { Status::Row, header, y++ });
+    }
+};
+
+IncrementalDecoder::IncrementalDecoder(Storage state) noexcept: state_(Some(rstd::move(state))) {
+}
+IncrementalDecoder::IncrementalDecoder(IncrementalDecoder&& other) noexcept
+    : state_(other.state_.take()) {
+}
+auto IncrementalDecoder::operator=(IncrementalDecoder&& other) noexcept -> IncrementalDecoder& {
+    if (this != &other) state_ = other.state_.take();
+    return *this;
+}
+IncrementalDecoder::~IncrementalDecoder() = default;
+
+auto IncrementalDecoder::make(DecodeLimits limits, usize max_working_bytes, Allocator working)
+    -> WebpResult<IncrementalDecoder> {
+    auto control = working.clone();
+    auto state   = Storage::try_make_in(
+        rstd::move(control), rstd::move(limits), max_working_bytes, rstd::move(working));
+    if (! state) return Err(Error::Allocation());
+    return Ok(IncrementalDecoder(state.unwrap()));
+}
+
+auto IncrementalDecoder::reserve_working_bytes(usize bytes) -> WebpResult<empty> {
+    if (! state_ || (*state_)->y != u32()) return Err(Error::InvalidState());
+    return (*state_)->budget.charge(bytes);
+}
+
+auto IncrementalDecoder::advance(slice<u8> prefix, bool final, mut_ref<u8[]> row)
+    -> WebpResult<IncrementalStep> {
+    if (! state_) return Err(Error::InvalidState());
+    auto& state         = **state_;
+    auto  result        = state.advance(prefix, final, row);
+    state.reader.prefix = {};
+    if (state.rows.lossy) state.rows.lossy->update({});
+    if (state.rows.lossless) state.rows.lossless->update({});
+    if (! result && ! final && result.as_ref().unwrap_err().is_UnexpectedEof())
+        return Ok(IncrementalStep { IncrementalStep::Status::NeedInput, (*state_)->header });
+    if (! result || result->status == IncrementalStep::Status::Complete) state_ = None();
+    return result;
+}
+
 struct StreamDecoderState {
     RiffReader           reader;
     Header               header;
@@ -784,35 +963,17 @@ auto StreamDecoder::open_with_prefix(Box<dyn<io::Read>, rstd::alloc::SharedAlloc
     -> WebpResult<StreamDecoder> {
     auto opened = open_riff(rstd::move(input), prefix, limits);
     if (opened.is_err()) return Err(opened.unwrap_err());
-    auto reader = opened.unwrap();
-    auto first  = reader.next_chunk();
-    if (first.is_err()) return Err(first.unwrap_err());
-    const auto           chunk = first.unwrap();
-    Header               header {};
+    auto                 reader = opened.unwrap();
     Option<EncodedImage> image;
-    if (chunk.kind == ChunkKind::Extended) {
-        auto extended = read_extended_header(reader, chunk);
-        if (extended.is_err()) return Err(extended.unwrap_err());
-        const auto features = extended.unwrap();
-        if (features.animated) return Err(Error::UnsupportedAnimation());
-        header = features.canvas;
-    } else {
-        auto parsed = read_image_header(reader, chunk);
-        if (parsed.is_err()) return Err(parsed.unwrap_err());
-        header = parsed->header;
-        image  = Some(parsed.unwrap());
-    }
-
-    // The still image dimensions must match a VP8 or VP8L bitstream.
-    if (header.width > u32(16384) || header.height > u32(16384)) return Err(Error::InvalidData());
-    auto control = working.clone();
-    auto state   = Storage::try_make_in(rstd::move(control),
-                                        rstd::move(reader),
-                                        header,
-                                        rstd::move(image),
-                                        limits.max_output_bytes,
-                                        max_working_bytes,
-                                        rstd::move(working));
+    const auto           header  = rstd_try(still_header(reader, image));
+    auto                 control = working.clone();
+    auto                 state   = Storage::try_make_in(rstd::move(control),
+                                                        rstd::move(reader),
+                                                        header,
+                                                        rstd::move(image),
+                                                        limits.max_output_bytes,
+                                                        max_working_bytes,
+                                                        rstd::move(working));
     if (state.is_err()) return Err(Error::Allocation());
     return Ok(StreamDecoder(state.unwrap()));
 }

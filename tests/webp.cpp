@@ -105,6 +105,76 @@ TEST(Webp, DetectsRiffWebpSignature) {
     EXPECT_FALSE(liwebp::matches_signature("RIFF\x3c\0\0\0WAVE"_bytes));
 }
 
+static void check_incremental(slice<u8> data, bool needs_preview) {
+    auto expected = liwebp::decode(data).unwrap();
+    auto decoder  = liwebp::IncrementalDecoder::make().unwrap();
+    using Status  = liwebp::IncrementalStep::Status;
+    Vec<u8>  row, prefix;
+    u32      y {};
+    unsigned headers = 0;
+    bool     preview = false;
+    for (usize n(1); n <= data.len(); ++n) {
+        Vec<u8> moved;
+        moved.extend_from_slice(data.subslice(usize(), n));
+        prefix = rstd::move(moved);
+        for (;;) {
+            auto result = decoder.advance(prefix.as_slice(), false, row.deref_mut());
+            ASSERT_TRUE(result.is_ok());
+            if (result->status == Status::NeedInput) break;
+            if (result->status == Status::Metadata) {
+                EXPECT_EQ(result->header.width, expected.header.width);
+                EXPECT_EQ(result->header.height, expected.header.height);
+                row.resize_with(usize(result->header.width.to_primitive()) * usize(4), [] {
+                    return u8();
+                });
+                ++headers;
+                continue;
+            }
+            ASSERT_TRUE(result->status == Status::Row);
+            EXPECT_EQ(result->y, y);
+            EXPECT_EQ(row.as_slice(), expected.pixels.view().row(y).unwrap());
+            ++y;
+            preview |= n < data.len();
+        }
+    }
+    EXPECT_EQ(headers, 1u);
+    EXPECT_EQ(y, expected.header.height);
+    if (needs_preview) EXPECT_TRUE(preview);
+    EXPECT_TRUE(decoder.advance(data, true).unwrap().status == Status::Complete);
+    EXPECT_TRUE(decoder.advance(data, true).unwrap_err().is_InvalidState());
+}
+
+TEST(Webp, IncompleteAlphaCannotConsumeFollowingImage) {
+    Vec<u8> data;
+    data.extend_from_slice(compressed_alpha.subslice(usize(), usize(40)));
+    data[usize(4)]  = u8(88);
+    data[usize(34)] = u8(2);
+    data[usize(39)] = u8();
+    auto decoder    = liwebp::IncrementalDecoder::make().unwrap();
+    using Status    = liwebp::IncrementalStep::Status;
+    EXPECT_TRUE(decoder.advance(data.as_slice(), false).unwrap().status == Status::Metadata);
+    array<u8, 32> row {};
+    auto          result = decoder.advance(data.as_slice(), false, row.as_mut_slice());
+    ASSERT_TRUE(result.is_err());
+    EXPECT_TRUE(result.unwrap_err().is_InvalidData());
+    data.extend_from_slice(
+        compressed_alpha.subslice(usize(70), compressed_alpha.len() - usize(70)));
+    EXPECT_TRUE(
+        decoder.advance(data.as_slice(), true, row.as_mut_slice()).unwrap_err().is_InvalidState());
+}
+
+TEST(Webp, ResumesAcrossMovingPrefixes) {
+    check_incremental(lossy, false);
+    check_incremental(lossless, false);
+    check_incremental(alpha, false);
+    check_incremental(compressed_alpha, false);
+    auto decoder = liwebp::IncrementalDecoder::make().unwrap();
+    EXPECT_TRUE(decoder.advance(lossless.subslice(usize(), usize(11)), false).is_ok());
+    EXPECT_TRUE(decoder.advance(lossless.subslice(usize(), usize(10)), false)
+                    .unwrap_err()
+                    .is_InvalidState());
+}
+
 TEST(Webp, StaticVariantsMatchReferenceRgba) {
     struct Case {
         slice<u8> encoded, pixels;
@@ -495,6 +565,7 @@ TEST(Webp, FiltersAndUpsamplesAcrossMacroblockRows) {
                              "\x66\x26\x4b\xd9\x40\xb8\x38\xf3\x58\xd8\x3d\xbb\xb0\x00\x00\xfe"
                              "\xcb\xd6\x26\xe7\xa6\x70\xf2\x5f\x72\x05\x3d\x18\xce\xf8\x2c\x9a"
                              "\xb9\x4e\x88\x67\xba\x59\xb6\xa3\x3e\x86\x0d\x42\x00\x00"_bytes;
+    check_incremental(encoded, true);
     auto decoder = liwebp::StreamDecoder::open(io::Cursor(encoded), {}, usize(32 * 1024)).unwrap();
     array<u8, 247 * 4> row {};
     for (unsigned y = 0; y < 131; ++y) {

@@ -11,7 +11,7 @@ namespace
 {
 class BoolDecoder {
     slice<u8> bytes_;
-    usize     offset_ {};
+    usize     offset_ {}, begin_ {}, size_ {};
     unsigned  value_ {};
     unsigned  range_ = 254;
     int       bits_  = -8;
@@ -30,7 +30,13 @@ class BoolDecoder {
 
 public:
     BoolDecoder() = default;
-    explicit BoolDecoder(slice<u8> bytes): bytes_(bytes) { refill(); }
+    BoolDecoder(slice<u8> payload, usize begin, usize size): begin_(begin), size_(size) {
+        update(payload);
+    }
+    void update(slice<u8> payload) noexcept {
+        const auto start = rstd::min(payload.len(), begin_);
+        bytes_           = payload.subslice(start, rstd::min(size_, payload.len() - start));
+    }
 
     auto bit(unsigned probability = 128) noexcept -> unsigned {
         refill();
@@ -496,21 +502,24 @@ void filter_row(Plane         luma,
     }
 }
 
-auto partition_readers(slice<u8> payload, unsigned count, mut_ref<BoolDecoder[]> tokens)
-    -> WebpResult<empty> {
-    auto offset = usize((count - 1) * 3);
-    if (offset >= payload.len()) return Err(Error::UnexpectedEof());
+auto partition_readers(slice<u8>              payload,
+                       usize                  total,
+                       usize                  start,
+                       unsigned               count,
+                       mut_ref<BoolDecoder[]> tokens) -> WebpResult<empty> {
+    auto offset = start + usize((count - 1) * 3);
+    if (offset >= total || offset > payload.len()) return Err(Error::UnexpectedEof());
     for (unsigned i = 0; i + 1 < count; ++i) {
-        const auto index = usize(i * 3);
+        const auto index = start + usize(i * 3);
         const auto size  = usize(unsigned(payload[index].to_primitive()) |
                                  (unsigned(payload[index + usize(1)].to_primitive()) << 8) |
                                  (unsigned(payload[index + usize(2)].to_primitive()) << 16));
-        if (size > payload.len() - offset) return Err(Error::UnexpectedEof());
-        tokens[usize(i)] = BoolDecoder(payload.subslice(offset, size));
+        if (size > total - offset) return Err(Error::UnexpectedEof());
+        tokens[usize(i)] = BoolDecoder(payload, offset, size);
         offset += size;
     }
-    if (offset == payload.len()) return Err(Error::UnexpectedEof());
-    tokens[usize(count - 1)] = BoolDecoder(payload.subslice(offset, payload.len() - offset));
+    if (offset == total) return Err(Error::UnexpectedEof());
+    tokens[usize(count - 1)] = BoolDecoder(payload, offset, total - offset);
     return Ok(empty {});
 }
 } // namespace
@@ -523,6 +532,9 @@ struct Vp8Rows::State {
     unsigned                 partition_count {};
     int                      width {}, height {}, cols {};
     int                      block_row {}, first_y {}, ready_y {}, next_y {};
+    int                      column {};
+    Neighbors                left;
+    bool                     row_started {};
     WorkingBuffer<Neighbors> context;
     WorkingBuffer<Filter>    filters;
     PlaneBuffer<16>          luma;
@@ -530,9 +542,10 @@ struct Vp8Rows::State {
 
     explicit State(WorkingReservation reservation) noexcept: memory(rstd::move(reservation)) {}
 
-    auto prepare(slice<u8> payload, Vp8Frame header, WorkingBudget& budget) -> WebpResult<empty> {
+    auto prepare(slice<u8> payload, Vp8Frame header, WorkingBudget& budget, usize total)
+        -> WebpResult<empty> {
         if (header.first_partition_size > payload.len()) return Err(Error::UnexpectedEof());
-        bits = BoolDecoder(payload.subslice(usize(), header.first_partition_size));
+        bits = BoolDecoder(payload, usize(), header.first_partition_size);
         bits.read(2); // Color space and clamping flags.
         const auto segments = parse_segments(bits, frame);
         parse_filter(bits, frame, segments);
@@ -542,10 +555,8 @@ struct Vp8Rows::State {
         parse_probabilities(bits, frame);
         if (bits.exhausted()) return Err(Error::UnexpectedEof());
 
-        const auto coefficient_data = payload.subslice(header.first_partition_size,
-                                                       payload.len() - header.first_partition_size);
-        auto       partitions =
-            partition_readers(coefficient_data, partition_count, tokens.as_mut_slice());
+        auto partitions = partition_readers(
+            payload, total, header.first_partition_size, partition_count, tokens.as_mut_slice());
         if (partitions.is_err()) return partitions;
 
         width          = static_cast<int>(header.image.width.to_primitive());
@@ -567,19 +578,29 @@ struct Vp8Rows::State {
     }
 
     auto next_macroblock_row() -> WebpResult<empty> {
-        const auto y      = luma.begin_row(block_row);
-        const auto u      = blue.begin_row(block_row);
-        const auto v      = red.begin_row(block_row);
-        const int  origin = block_row == 0 ? 0 : PlaneBuffer<16>::border;
-        Neighbors  left;
-        auto&      coefficients = tokens[usize(unsigned(block_row) % partition_count)];
-        for (int col = 0; col < cols; ++col) {
-            auto&      top = context.values[usize(col)];
+        const auto y           = row_started ? luma.plane() : luma.begin_row(block_row);
+        const auto u           = row_started ? blue.plane() : blue.begin_row(block_row);
+        const auto v           = row_started ? red.plane() : red.begin_row(block_row);
+        row_started            = true;
+        const int origin       = block_row == 0 ? 0 : PlaneBuffer<16>::border;
+        auto&     coefficients = tokens[usize(unsigned(block_row) % partition_count)];
+        for (; column < cols; ++column) {
+            const int col = column;
+            auto&     top = context.values[usize(col)];
+            // Commit both entropy streams and neighbour state only for a whole macroblock.
+            auto       modes            = bits;
+            auto       tokens_for_block = coefficients;
+            auto       above            = top;
+            auto       side             = left;
             Macroblock block;
-            read_modes(bits, frame, top, left, block);
-            if (bits.exhausted()) return Err(Error::UnexpectedEof());
-            const bool nonzero = read_residuals(coefficients, frame, top, left, block);
-            if (coefficients.exhausted()) return Err(Error::UnexpectedEof());
+            read_modes(modes, frame, above, side, block);
+            if (modes.exhausted()) return Err(Error::UnexpectedEof());
+            const bool nonzero = read_residuals(tokens_for_block, frame, above, side, block);
+            if (tokens_for_block.exhausted()) return Err(Error::UnexpectedEof());
+            bits         = modes;
+            coefficients = tokens_for_block;
+            top          = above;
+            left         = side;
             reconstruct_luma(y, col * 16, origin, block);
             reconstruct_plane<8>(u,
                                  col * 8,
@@ -609,7 +630,10 @@ struct Vp8Rows::State {
         first_y = block_row * 16 - origin;
         // The next edge can change the last three chroma rows. The first
         // retained row is read-only, so its even luma row is already final.
-        ready_y = last ? height : end - PlaneBuffer<16>::border + 1;
+        ready_y     = last ? height : end - PlaneBuffer<16>::border + 1;
+        column      = 0;
+        row_started = false;
+        left        = {};
         ++block_row;
         return Ok(empty {});
     }
@@ -645,16 +669,21 @@ Vp8Rows::Vp8Rows(Vp8Rows&&) noexcept                    = default;
 auto Vp8Rows::operator=(Vp8Rows&&) noexcept -> Vp8Rows& = default;
 Vp8Rows::~Vp8Rows()                                     = default;
 
-auto Vp8Rows::open(slice<u8> payload, Vp8Frame header, WorkingBudget& budget)
+auto Vp8Rows::open(slice<u8> payload, Vp8Frame header, WorkingBudget& budget, Option<usize> size)
     -> WebpResult<Vp8Rows> {
     auto reserved = budget.reserve(usize(sizeof(State)));
     if (reserved.is_err()) return Err(reserved.unwrap_err());
     auto state = Storage::try_make_in(budget.allocator(), reserved.unwrap());
     if (state.is_err()) return Err(Error::Allocation());
     auto rows  = state.unwrap();
-    auto ready = rows->prepare(payload, header, budget);
+    auto ready = rows->prepare(payload, header, budget, size.unwrap_or(payload.len()));
     if (ready.is_err()) return Err(ready.unwrap_err());
     return Ok(Vp8Rows(rstd::move(rows)));
+}
+
+void Vp8Rows::update(slice<u8> payload) noexcept {
+    state_->bits.update(payload);
+    for (unsigned i = 0; i < state_->partition_count; ++i) state_->tokens[usize(i)].update(payload);
 }
 
 auto Vp8Rows::read_row(mut_ref<u8[]> rgba) -> WebpResult<empty> {

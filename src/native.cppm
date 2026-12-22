@@ -95,8 +95,10 @@ public:
     Vp8Rows(Vp8Rows&&) noexcept;
     auto operator=(Vp8Rows&&) noexcept -> Vp8Rows&;
     ~Vp8Rows();
-    static auto open(slice<u8> payload, Vp8Frame frame, WorkingBudget& budget)
-        -> WebpResult<Vp8Rows>;
+    static auto
+         open(slice<u8> payload, Vp8Frame frame, WorkingBudget& budget, Option<usize> size = {})
+             -> WebpResult<Vp8Rows>;
+    void update(slice<u8> payload) noexcept;
     auto read_row(mut_ref<u8[]> rgba) -> WebpResult<empty>;
 };
 
@@ -112,6 +114,7 @@ public:
     ~Vp8lRows();
     static auto open(slice<u8> payload, Header header, WorkingBudget& budget)
         -> WebpResult<Vp8lRows>;
+    void update(slice<u8> payload) noexcept;
     auto read_row() -> WebpResult<slice<u32>>;
 };
 

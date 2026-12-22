@@ -29,6 +29,8 @@ class Bits {
 public:
     explicit Bits(slice<u8> bytes): bytes_(bytes) {}
 
+    void update(slice<u8> bytes) noexcept { bytes_ = bytes; }
+
     auto ensure(unsigned count) noexcept -> bool {
         if (buffered_ >= count) return true;
         if (bytes_.len() - next_ >= usize(4)) {
@@ -392,7 +394,7 @@ struct EntropyRows {
     ImageStream   cache;
     unsigned      y = 0;
     usize         copy_left {};
-    usize         distance {};
+    usize         distance {}, partial {};
 
     auto read_row(Bits& bits) -> WebpResult<slice<u32>>;
 };
@@ -435,14 +437,14 @@ auto open_entropy(Bits&          bits,
                             cache.unwrap() });
 }
 
-auto EntropyRows::read_row(Bits& bits) -> WebpResult<slice<u32>> {
+auto EntropyRows::read_row(Bits& input) -> WebpResult<slice<u32>> {
     if (y >= height) return Err(Error::InvalidState());
     const auto size     = usize(width) * usize(height);
     const auto start    = usize(y) * usize(width);
     const auto capacity = history.values.len();
     const auto first    = start % capacity;
     const auto end      = first + usize(width);
-    auto       cursor   = first;
+    auto       cursor   = first + partial;
     auto       emit     = [&](u32 pixel) {
         history.values[cursor++] = pixel;
         if (cache_bits != 0) {
@@ -461,6 +463,7 @@ auto EntropyRows::read_row(Bits& bits) -> WebpResult<slice<u32>> {
         }
     };
     if (copy_left != usize()) copy();
+    partial                = cursor - first;
     const auto tile_pixels = 1u << model.tile_bits;
     while (cursor < end) {
         usize group_index {};
@@ -472,6 +475,7 @@ auto EntropyRows::read_row(Bits& bits) -> WebpResult<slice<u32>> {
             tile_end             = cursor + usize(rstd::cmp::min(width - x, remaining));
         }
         const auto& group = model.groups.values[group_index];
+        Bits        bits  = input;
         auto        read  = [&](usize channel) {
             const auto table = lookups.groups.values.is_empty()
                                    ? slice<u16> {}
@@ -487,23 +491,29 @@ auto EntropyRows::read_row(Bits& bits) -> WebpResult<slice<u32>> {
                 if (pixel.is_err()) return Err(pixel.unwrap_err());
                 emit(pixel.unwrap());
             } else if (symbol < cached_colors) {
-                copy_left = usize(prefix_value(bits, symbol - literals));
+                const auto length = usize(prefix_value(bits, symbol - literals));
                 if (bits.eof()) return Err(Error::UnexpectedEof());
                 auto decoded_distance = read(usize(4));
                 if (decoded_distance.is_err()) return Err(decoded_distance.unwrap_err());
-                distance = pixel_distance(width, prefix_value(bits, decoded_distance.unwrap()));
+                const auto back =
+                    pixel_distance(width, prefix_value(bits, decoded_distance.unwrap()));
                 if (bits.eof()) return Err(Error::UnexpectedEof());
                 const auto position = start + (cursor - first);
-                if (distance > position || distance > capacity || copy_left > size - position)
+                if (back > position || back > capacity || length > size - position)
                     return Err(Error::InvalidData());
+                copy_left = length;
+                distance  = back;
                 copy();
             } else {
                 const auto index = usize(symbol - cached_colors);
                 if (index >= cache.values.len()) return Err(Error::InvalidData());
                 emit(cache.values[index]);
             }
+            input   = bits;
+            partial = cursor - first;
         }
     }
+    partial = usize();
     ++y;
     return Ok(history.values.as_slice().subslice(first, usize(width)));
 }
@@ -786,12 +796,16 @@ auto Vp8lRows::open(slice<u8> payload, Header header, WorkingBudget& budget)
     return Ok(Vp8lRows(state.unwrap()));
 }
 
+void Vp8lRows::update(slice<u8> payload) noexcept {
+    state_->bits.update(payload);
+}
+
 auto Vp8lRows::read_row() -> WebpResult<slice<u32>> {
     auto&      state = *state_;
     const auto y     = state.entropy.y;
     auto       row   = state.entropy.read_row(state.bits);
     if (row.is_err()) {
-        state.entropy.y = state.entropy.height;
+        if (! row.as_ref().unwrap_err().is_UnexpectedEof()) state.entropy.y = state.entropy.height;
         return Err(row.unwrap_err());
     }
     if (state.count == 0) return row;
