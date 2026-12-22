@@ -229,7 +229,7 @@ struct Impl<fmt::Display, liwebp::Error> : ImplBase<liwebp::Error> {
 template<>
 struct Impl<fmt::Debug, liwebp::Error> : Impl<fmt::Display, liwebp::Error> {};
 template<>
-struct Impl<error::Error, liwebp::Error> : DefaultInImpl<error::Error, liwebp::Error> {
+struct Impl<error::Error, liwebp::Error> : ImplBase<liwebp::Error> {
     auto source() const noexcept -> Option<error::ErrorRef> {
         RSTD_MATCH(this->self()) {
             RSTD_CASE(Io, cause) {

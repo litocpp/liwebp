@@ -19,7 +19,7 @@ struct FragmentedInput {
 namespace rstd
 {
 template<>
-struct Impl<io::Read, FragmentedInput> : DefaultInImpl<io::Read, FragmentedInput> {
+struct Impl<io::Read, FragmentedInput> : ImplBase<FragmentedInput> {
     auto read(mut_ref<u8[]> output) -> io::Result<usize> {
         auto& input    = this->self();
         auto& position = input.position.get_mut();
