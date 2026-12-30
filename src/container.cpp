@@ -203,6 +203,10 @@ auto open_riff(ReadBox input, slice<u8> prefix, const DecodeLimits& limits)
     return Ok(RiffReader { Some(rstd::move(input)), total - riff_header_size, limits.metadata });
 }
 
+auto animation_flag(u8 flags) noexcept -> bool {
+    return (flags.to_primitive() & 2u) != 0;
+}
+
 auto read_extended_header(RiffReader& reader, Chunk chunk) -> WebpResult<ExtendedHeader> {
     if (chunk.size != usize(10)) return Err(Error::InvalidData());
     array<u8, 10> header {};
@@ -212,8 +216,7 @@ auto read_extended_header(RiffReader& reader, Chunk chunk) -> WebpResult<Extende
     const auto width  = le24(bytes, usize(4)) + 1;
     const auto height = le24(bytes, usize(7)) + 1;
     if (u64(width) * u64(height) > u64(0xffffffffu)) return Err(Error::InvalidData());
-    return Ok(
-        ExtendedHeader { { u32(width), u32(height) }, (bytes[usize()].to_primitive() & 2u) != 0 });
+    return Ok(ExtendedHeader { { u32(width), u32(height) }, animation_flag(bytes[usize()]) });
 }
 
 auto read_image_header(RiffReader& reader, Chunk chunk) -> WebpResult<EncodedImage> {
@@ -396,11 +399,14 @@ struct ImageRows {
     Option<Vp8lRows>  lossless;
     bool              has_alpha {};
 
-    static auto
-    open(RiffReader& reader, Header header, Option<EncodedImage> initial, WorkingBudget& budget)
-        -> WebpResult<ImageRows> {
+    static auto open(RiffReader&          reader,
+                     Header               header,
+                     Option<EncodedImage> initial,
+                     WorkingBudget&       budget,
+                     Option<AlphaRows>    alpha = None()) -> WebpResult<ImageRows> {
         ImageRows rows;
-        auto      image =
+        rows.alpha = rstd::move(alpha);
+        auto image =
             initial ? initial.unwrap() : rstd_try(locate_image(reader, header, budget, rows.alpha));
         rows.payload     = rstd_try(reader.payload(image.size, image.padding, budget));
         const auto bytes = rows.payload.values.as_slice();
@@ -709,6 +715,12 @@ auto matches_signature(slice<u8> bytes) noexcept -> bool {
     return bytes.len() >= riff_header_size && matches_signature_prefix(bytes);
 }
 
+auto matches_animation_signature(slice<u8> bytes) noexcept -> bool {
+    return bytes.len() >= usize(21) && matches_signature(bytes) &&
+           chunk_kind(le32(bytes, riff_header_size)) == ChunkKind::Extended &&
+           animation_flag(bytes[usize(20)]);
+}
+
 AnimationDecoder::AnimationDecoder(Storage state) noexcept: state_(Some(rstd::move(state))) {
 }
 
@@ -900,6 +912,7 @@ struct StreamDecoderState {
     RiffReader           reader;
     Header               header;
     Option<EncodedImage> image;
+    Option<AlphaRows>    alpha;
     usize                max_output_bytes;
     WorkingBudget        budget;
     Option<ImageRows>    rows;
@@ -920,7 +933,9 @@ struct StreamDecoderState {
           budget(working_bytes, rstd::move(working)) {}
 
     auto read_row(mut_ref<u8[]> output) -> WebpResult<empty> {
-        if (! rows) rows = Some(rstd_try(ImageRows::open(reader, header, image.take(), budget)));
+        if (! rows)
+            rows =
+                Some(rstd_try(ImageRows::open(reader, header, image.take(), budget, alpha.take())));
         rstd_try(rows->read_row(output));
         ++next;
         return Ok(empty {});
@@ -983,6 +998,21 @@ auto StreamDecoder::info() const& noexcept -> const Header& {
     return state_.is_some() ? (*state_)->header : empty_header;
 }
 
+auto StreamDecoder::read_lossy() -> WebpResult<bool> {
+    if (! state_ || (*state_)->rows || (*state_)->complete || (*state_)->failed)
+        return Err(Error::InvalidState());
+    auto& state = **state_;
+    if (! state.image) {
+        auto image = locate_image(state.reader, state.header, state.budget, state.alpha);
+        if (image.is_err()) {
+            state.failed = true;
+            return Err(image.unwrap_err());
+        }
+        state.image = Some(image.unwrap());
+    }
+    return Ok(state.image->vp8.is_some());
+}
+
 auto StreamDecoder::reserve_working_bytes(usize bytes) -> WebpResult<empty> {
     if (! state_ || (*state_)->rows || (*state_)->complete || (*state_)->failed)
         return Err(Error::InvalidState());
@@ -1015,8 +1045,8 @@ auto StreamDecoder::decode(rstd::alloc::SharedAllocator output_memory) && -> Web
     auto state = state_.take().unwrap();
     auto pixels =
         rstd_try(raster(state->header, state->max_output_bytes, rstd::move(output_memory)));
-    auto rows =
-        rstd_try(ImageRows::open(state->reader, state->header, state->image.take(), state->budget));
+    auto rows = rstd_try(ImageRows::open(
+        state->reader, state->header, state->image.take(), state->budget, state->alpha.take()));
     rstd_try(rows.read_all(pixels.view_mut()));
     rstd_try(finish_riff(state->reader));
     return Ok(Image { state->header, rstd::move(pixels) });

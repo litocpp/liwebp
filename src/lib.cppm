@@ -76,6 +76,8 @@ struct AnimationFrame {
 
 auto matches_signature_prefix(slice<u8> bytes) noexcept -> bool;
 auto matches_signature(slice<u8> bytes) noexcept -> bool;
+// Selects the animation decoder from a prefix. Decoding still validates the container.
+auto matches_animation_signature(slice<u8> bytes) noexcept -> bool;
 
 struct IncrementalStep {
     enum class Status
@@ -162,6 +164,8 @@ public:
     auto info() const& noexcept [[clang::lifetimebound]] -> const Header&;
     auto info() const&& -> const Header& = delete;
 
+    // Read through the VP8/VP8L header, retaining any preceding alpha for decode.
+    auto read_lossy() -> WebpResult<bool>;
     // Reserve caller scratch space before the first row or full decode.
     auto reserve_working_bytes(usize bytes) -> WebpResult<empty>;
     // Each call writes one complete straight RGBA8 row.
