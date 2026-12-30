@@ -833,7 +833,6 @@ struct IncrementalDecoderState {
         if (header.width == u32()) {
             reader.remaining = reader.total - riff_header_size;
             header           = rstd_try(still_header(reader, image));
-            rstd_try(check_raster_size(header, limits.max_output_bytes));
             return Ok(IncrementalStep { Status::Metadata, header });
         }
         if (! image) image = Some(rstd_try(locate_image(reader, header, budget, rows.alpha)));

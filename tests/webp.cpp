@@ -107,8 +107,9 @@ TEST(Webp, DetectsRiffWebpSignature) {
 
 static void check_incremental(slice<u8> data, bool needs_preview) {
     auto expected = liwebp::decode(data).unwrap();
-    auto decoder  = liwebp::IncrementalDecoder::make().unwrap();
-    using Status  = liwebp::IncrementalStep::Status;
+    auto decoder =
+        liwebp::IncrementalDecoder::make({ .max_output_bytes = expected.pixels.stride() }).unwrap();
+    using Status = liwebp::IncrementalStep::Status;
     Vec<u8>  row, prefix;
     u32      y {};
     unsigned headers = 0;
