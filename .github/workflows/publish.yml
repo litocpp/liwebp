@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,24 +14,18 @@ concurrency:
 
 jobs:
   publish:
-    name: Publish packages
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Publish packages
-        uses: hypengw/lito-action@v0.1.4
-        with:
-          command: publish
-          token: ${{ secrets.LITO_TOKEN }}
-          package: liwebp
+    name: Publish liwebp
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: hypengw/lito-action/.github/workflows/publish.yml@e928f180e40f1a1e8d089501b6e474cac5891578 # v0.1.5
+    with:
+      package: liwebp
+      environment: release
 
   release:
     name: Release
-    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: publish
     runs-on: ubuntu-24.04
     permissions:

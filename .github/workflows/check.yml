@@ -24,6 +24,6 @@ jobs:
         run: python -m pip install clang-format==22.1.8
 
       - name: Check formatting
-        uses: hypengw/lito-action@v0.1.4
+        uses: hypengw/lito-action@e928f180e40f1a1e8d089501b6e474cac5891578 # v0.1.5
         with:
           command: format-check
